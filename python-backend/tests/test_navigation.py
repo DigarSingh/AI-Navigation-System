@@ -3,7 +3,6 @@ import sys
 import math
 import pytest
 import networkx as nx
-import pandas as pd
 
 # Add python-backend directory to sys.path so app can be imported
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -26,6 +25,18 @@ def client():
         yield client
 
 
+@pytest.fixture
+def travel_model(monkeypatch):
+    """Exercise model integration when the optional trained model is unavailable."""
+    if app.ml_model is None:
+        class TestModel:
+            def predict(self, features):
+                assert list(features.columns) == app.ML_FEATURE_NAMES
+                return [features.iloc[0]["distance_km"] / 70]
+
+        monkeypatch.setattr(app, "ml_model", TestModel())
+
+
 # ============================================================================
 # 1. Health and Discovery Endpoints
 # ============================================================================
@@ -37,7 +48,7 @@ def test_health_check(client):
     data = res.get_json()
     assert data["status"] == "healthy"
     assert data["graph_loaded"] is True
-    assert data["model_loaded"] is True
+    assert data["model_loaded"] is (app.ml_model is not None)
     assert data["nodes_count"] == 105
     assert data["edges_count"] == 161
     assert "Delhi" in data["cities_available"]
@@ -96,7 +107,7 @@ def test_dijkstra_real_network_connectivity():
 # 3. Route Planning API (/predict)
 # ============================================================================
 
-def test_predict_valid_route(client):
+def test_predict_valid_route(client, travel_model):
     """Verify route prediction between Delhi and Mumbai."""
     res = client.post("/predict", json={"source": "Delhi", "destination": "Mumbai"})
     assert res.status_code == 200
@@ -237,7 +248,7 @@ def test_alternate_routes_details_metadata():
 # 6. Machine Learning Model & Fallback Verification
 # ============================================================================
 
-def test_ml_prediction_validity():
+def test_ml_prediction_validity(travel_model):
     """Verify ML predictions are numeric, finite, non-negative, and in hours."""
     res = app.calculate_travel_time(280.0)  # Delhi to Jaipur
     assert res["method"] == "ml_random_forest"
@@ -283,7 +294,7 @@ def test_cors_headers(client):
 # 8. Extended Edge Cases & Quality Assurance
 # ============================================================================
 
-def test_ml_extrapolation_extreme_distance():
+def test_ml_extrapolation_extreme_distance(travel_model):
     """Verify that extreme distances (>1500 km) extrapolate properly and yield realistic speeds."""
     res = app.calculate_travel_time(3500.0)
     assert res["method"] == "ml_random_forest"
@@ -340,6 +351,50 @@ def test_predict_with_gps_destination_coord(client):
     assert data["coordinates"][-1] == [30.3255, 78.0412]
     assert data["path"][0] == "Delhi"
     assert data["distance"] > 200
+
+
+@pytest.mark.parametrize("coordinate", [None, [91, 0], [0, -181], ["28", 77], [True, 77], [28, 77, 0]])
+def test_predict_rejects_invalid_gps_coordinates(client, coordinate):
+    response = client.post("/predict", json={
+        "source": "Your Location",
+        "destination": "Delhi",
+        "user_coord": coordinate,
+    })
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("source,destination", [
+    ("Your Location", "Delhi"),
+    ("Delhi", "Your Location"),
+])
+def test_route_inside_nearest_city_has_two_distinct_endpoints(client, source, destination):
+    coordinate = [28.61, 77.21]
+    response = client.post("/predict", json={
+        "source": source, "destination": destination, "user_coord": coordinate,
+    })
+    assert response.status_code == 200
+    route = response.get_json()
+    assert route["path"] == [source, destination]
+    assert len(route["coordinates"]) == 2
+    assert route["coordinates"][route["path"].index("Your Location")] == coordinate
+    assert route["distance"] > 0
+    assert route["geometry_is_approximate"] is True
+    assert [step["location"] for step in route["steps"]] == route["coordinates"]
+
+
+def test_gps_alternatives_preserve_the_exact_endpoint_and_use_their_own_steps(client):
+    coordinate = [28.61, 77.21]
+    response = client.post("/predict", json={
+        "source": "Your Location", "destination": "Mumbai", "user_coord": coordinate,
+    })
+    assert response.status_code == 200
+    primary = response.get_json()
+    assert primary["alternate_route_details"]
+    for alternative in primary["alternate_route_details"]:
+        assert alternative["path"] != primary["path"]
+        assert alternative["coordinates"][0] == coordinate
+        assert alternative["geometry_is_approximate"] is True
+        assert [step["location"] for step in alternative["steps"]] == alternative["coordinates"]
 
 
 

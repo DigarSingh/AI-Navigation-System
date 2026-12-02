@@ -129,10 +129,25 @@ export const CITY_COORDS: Record<string, [number, number]> = {
 
 export const ALL_CITIES = Object.keys(CITY_COORDS).sort();
 
+const GPS_LOCATIONS = new Set([
+  "your location", "my location", "current location", "your current location",
+  "my current location", "gps", "gps location", "gps current location",
+]);
+
+export function isGpsLocation(value: string): boolean {
+  return GPS_LOCATIONS.has(value.trim().toLowerCase());
+}
+
+export function isCoordinate(value: unknown): value is [number, number] {
+  return Array.isArray(value) && value.length === 2 &&
+    typeof value[0] === "number" && Number.isFinite(value[0]) && Math.abs(value[0]) <= 90 &&
+    typeof value[1] === "number" && Number.isFinite(value[1]) && Math.abs(value[1]) <= 180;
+}
+
 /**
  * Calculates great circle distance between two points on Earth in km
  */
-function haversineDistance(
+export function haversineDistance(
   lat1: number,
   lon1: number,
   lat2: number,
@@ -147,7 +162,7 @@ function haversineDistance(
       Math.cos((lat2 * Math.PI) / 180) *
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const c = 2 * Math.asin(Math.sqrt(Math.min(1, a)));
   return R * c;
 }
 

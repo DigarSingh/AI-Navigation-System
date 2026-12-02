@@ -1,9 +1,4 @@
-/**
- * Built-in High Performance Dijkstra Router & Road Network Engine
- * Guarantees zero-downtime routing even if the external Python backend is offline or sleeping.
- */
-
-import { CITY_COORDS, findNearestCity } from "./cities";
+import { CITY_COORDS, findNearestCity, haversineDistance, isCoordinate, isGpsLocation } from "./cities";
 
 export interface RouteStep {
   instruction: string;
@@ -11,25 +6,26 @@ export interface RouteStep {
   duration?: string;
   type?: string;
   modifier?: string;
+  location?: [number, number];
 }
 
-export interface AlternateRouteDetail {
-  path: string[];
-  distance: number;
-  time: string;
-  hours: number;
-  method: string;
-  coordinates?: [number, number][];
-  geometry?: [number, number][];
-}
-
-export interface ComputedRoute {
+interface RoutePlan {
   path: string[];
   distance: number;
   time: string;
   coordinates: [number, number][];
   geometry: [number, number][];
+  geometry_is_approximate: boolean;
   steps: RouteStep[];
+}
+
+export interface AlternateRouteDetail extends RoutePlan {
+  hours: number;
+  method: string;
+  osrm_time: string | null;
+}
+
+export interface ComputedRoute extends RoutePlan {
   alternate_routes: string[][];
   alternate_route_details: AlternateRouteDetail[];
   prediction_method: string;
@@ -38,6 +34,12 @@ export interface ComputedRoute {
   osrm_estimated_time: string | null;
   source: string;
   destination: string;
+}
+
+export class RouteInputError extends Error {
+  constructor(message: string, public readonly status: 400 | 404) {
+    super(message);
+  }
 }
 
 const CONNECTIONS: [string, string, number][] = [
@@ -280,6 +282,8 @@ export function dijkstra(
   target: string,
   excludedEdges: Set<string> = new Set()
 ): { path: string[]; distance: number } | null {
+  if (!ADJACENCY.has(source) || !ADJACENCY.has(target)) return null;
+
   const distances = new Map<string, number>();
   const previous = new Map<string, string | null>();
   const unvisited = new Set<string>();
@@ -324,7 +328,8 @@ export function dijkstra(
     }
   }
 
-  if (distances.get(target) === Infinity) return null;
+  const distance = distances.get(target) ?? Infinity;
+  if (!Number.isFinite(distance)) return null;
 
   const path: string[] = [];
   let curr: string | null = target;
@@ -333,192 +338,262 @@ export function dijkstra(
     curr = previous.get(curr) || null;
   }
 
-  return { path, distance: distances.get(target) || 0 };
+  return { path, distance };
 }
 
-/**
- * High-precision standalone route computer matching real road geometry and travel times
- */
+type Coordinate = [number, number];
+type GraphRoute = NonNullable<ReturnType<typeof dijkstra>>;
+
+const CITY_NAMES = new Map(Object.keys(CITY_COORDS).map((city) => [city.toLowerCase(), city]));
+const DEMO_OSRM = "https://router.project-osrm.org";
+const OSRM_BASE = (process.env.OSRM_URL?.trim() || DEMO_OSRM).replace(/\/+$/, "");
+
+function getEndpoint(input: string, role: "Source" | "Destination", userCoord?: Coordinate) {
+  const name = input.trim();
+  if (isGpsLocation(name)) {
+    if (!isCoordinate(userCoord)) {
+      throw new RouteInputError("A valid GPS location is required", 400);
+    }
+    return { city: findNearestCity(...userCoord).city, gps: userCoord };
+  }
+
+  const city = CITY_NAMES.get(name.toLowerCase());
+  if (!city) throw new RouteInputError(`${role} city '${name}' not found in network`, 404);
+  return { city };
+}
+
+interface OsrmStep {
+  distance: number;
+  duration: number;
+  name?: string;
+  ref?: string;
+  maneuver: { type: string; modifier?: string; location: Coordinate; exit?: number };
+}
+
+interface OsrmRoute {
+  distance: number;
+  duration: number;
+  geometry: { coordinates: Coordinate[] };
+  legs: { steps: OsrmStep[] }[];
+}
+
+function toMapCoordinate([longitude, latitude]: Coordinate): Coordinate {
+  return [latitude, longitude];
+}
+
+function describeManeuver(step: OsrmStep): string {
+  const { type, modifier, exit } = step.maneuver;
+  const road = step.name || step.ref;
+  const onRoad = road ? ` on ${road}` : "";
+  const direction = modifier && modifier !== "straight" ? ` ${modifier}` : "";
+
+  switch (type) {
+    case "depart":
+      return `Depart${onRoad}`;
+    case "arrive":
+      return "Arrive at destination";
+    case "turn":
+    case "end of road":
+      return modifier === "uturn" ? `Make a U-turn${onRoad}` : `Turn${direction}${onRoad}`;
+    case "fork":
+      return `Keep${direction}${onRoad}`;
+    case "merge":
+      return `Merge${direction}${onRoad}`;
+    case "on ramp":
+      return `Take the ramp${direction}${onRoad}`;
+    case "off ramp":
+      return `Take the exit${direction}${onRoad}`;
+    case "roundabout":
+    case "rotary":
+    case "roundabout turn":
+      return exit
+        ? `At the roundabout, take exit ${exit}${onRoad}`
+        : `Enter the roundabout${onRoad}`;
+    case "exit roundabout":
+    case "exit rotary":
+      return `Exit the roundabout${onRoad}`;
+    default:
+      return `Continue${direction}${onRoad}`;
+  }
+}
+
+async function fetchRoadRoute(coordinates: Coordinate[]) {
+  const waypoints = coordinates.map(([lat, lon]) => `${lon},${lat}`).join(";");
+  const options = `overview=full&geometries=geojson&steps=true&generate_hints=false&waypoints=0;${coordinates.length - 1}`;
+  try {
+    const response = await fetch(`${OSRM_BASE}/route/v1/driving/${waypoints}?${options}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(4000),
+      headers: { "User-Agent": "NavIndia/1.0" },
+    });
+    if (!response.ok) return null;
+
+    const data: { code?: string; routes?: OsrmRoute[] } = await response.json();
+    const route = data.routes?.[0];
+    if (data.code !== "Ok" || !route || !Number.isFinite(route.distance) ||
+        route.distance <= 0 || !Number.isFinite(route.duration) || route.duration <= 0) return null;
+
+    const geometry = route.geometry.coordinates.map(toMapCoordinate);
+    if (geometry.length < 2 || !geometry.every(isCoordinate)) return null;
+
+    const steps = route.legs.flatMap((leg) => leg.steps.map((step): RouteStep => ({
+      instruction: describeManeuver(step),
+      distance_km: Number((step.distance / 1000).toFixed(4)),
+      duration: formatDuration(step.duration),
+      type: step.maneuver.type,
+      modifier: step.maneuver.modifier,
+      location: toMapCoordinate(step.maneuver.location),
+    })));
+    if (steps.length < 2 || steps[0]?.type !== "depart" || steps.at(-1)?.type !== "arrive" ||
+        !steps.every((step) => isCoordinate(step.location) && Number.isFinite(step.distance_km) &&
+          step.distance_km >= 0)) return null;
+
+    return { geometry, steps, distanceKm: route.distance / 1000, seconds: route.duration };
+  } catch {
+    return null;
+  }
+}
+
+function sameCoordinate([latA, lonA]: Coordinate, [latB, lonB]: Coordinate) {
+  return latA === latB && lonA === lonB;
+}
+
+async function planRoute(
+  route: GraphRoute,
+  originGps?: Coordinate,
+  destinationGps?: Coordinate,
+  requestRoadGeometry = true
+) {
+  const path = [...route.path];
+  const coordinates = path.map((city) => CITY_COORDS[city]);
+  const legDistances = path.slice(1).map((city, index) =>
+    ADJACENCY.get(path[index])!.find((edge) => edge.to === city)!.distance
+  );
+
+  if (originGps) {
+    if (!sameCoordinate(originGps, coordinates[0])) {
+      legDistances.unshift(haversineDistance(...originGps, ...coordinates[0]));
+      path.unshift("Your Location");
+      coordinates.unshift(originGps);
+    } else {
+      path[0] = "Your Location";
+    }
+  }
+  if (destinationGps) {
+    const last = coordinates.length - 1;
+    if (!sameCoordinate(destinationGps, coordinates[last])) {
+      legDistances.push(haversineDistance(...coordinates[last], ...destinationGps));
+      path.push("Your Location");
+      coordinates.push(destinationGps);
+    } else {
+      path[last] = "Your Location";
+    }
+  }
+
+  if (requestRoadGeometry) {
+    // Route from the exact GPS endpoint without a detour through its nearest city center.
+    const roadPath = route.path.length === 1 ? [...path] : [...route.path];
+    const roadCoordinates = route.path.length === 1 ? [...coordinates] : route.path.map((city) => CITY_COORDS[city]);
+    if (originGps) {
+      roadPath[0] = "Your Location";
+      roadCoordinates[0] = originGps;
+    }
+    if (destinationGps) {
+      roadPath[roadPath.length - 1] = "Your Location";
+      roadCoordinates[roadCoordinates.length - 1] = destinationGps;
+    }
+
+    const road = await fetchRoadRoute(roadCoordinates);
+    if (road) {
+      const estimatedSeconds = road.seconds * 1.1;
+      return {
+        path: roadPath,
+        coordinates: roadCoordinates,
+        geometry: road.geometry,
+        geometry_is_approximate: false,
+        distance: Number(road.distanceKm.toFixed(2)),
+        time: formatDuration(estimatedSeconds),
+        steps: road.steps,
+        hours: Number((estimatedSeconds / 3600).toFixed(2)),
+        method: "real_road_network",
+        osrm_time: formatDuration(road.seconds),
+      };
+    }
+  }
+
+  const distance = legDistances.reduce((sum, length) => sum + length, 0);
+  const hours = distance / 70;
+  const steps: RouteStep[] = path.map((city, index) => {
+    const isDestination = index === path.length - 1;
+    const label = city === "Your Location" ? "your location" : city;
+    return {
+      instruction: index === 0 ? `Depart from ${label}` : isDestination
+        ? `Arrive at ${label}`
+        : `Continue through ${label}`,
+      distance_km: Number((legDistances[index] ?? 0).toFixed(4)),
+      location: coordinates[index],
+      type: index === 0 ? "depart" : isDestination ? "arrive" : "continue",
+    };
+  });
+
+  return {
+    path,
+    coordinates,
+    geometry: coordinates,
+    geometry_is_approximate: true,
+    distance: Number(distance.toFixed(2)),
+    time: formatDuration(hours * 3600),
+    steps,
+    hours: Number(hours.toFixed(2)),
+    method: "highway_dijkstra",
+    osrm_time: null,
+  };
+}
+
+function findAlternate(route: GraphRoute): GraphRoute | null {
+  let best: GraphRoute | null = null;
+  const source = route.path[0];
+  const destination = route.path[route.path.length - 1];
+  for (let index = 1; index < route.path.length; index++) {
+    const excluded = [route.path[index - 1], route.path[index]].sort().join("-");
+    const candidate = dijkstra(source, destination, new Set([excluded]));
+    if (candidate && (!best || candidate.distance < best.distance)) best = candidate;
+  }
+  return best;
+}
+
 export async function computeDijkstraRoute(
   sourceInput: string,
   destinationInput: string,
-  userCoord?: [number, number]
+  userCoord?: Coordinate
 ): Promise<ComputedRoute> {
-  const trimmedSrc = sourceInput.trim();
-  const isGpsOrigin =
-    trimmedSrc.toLowerCase().includes("location") ||
-    trimmedSrc.toLowerCase().includes("gps") ||
-    trimmedSrc.toLowerCase() === "my location" ||
-    trimmedSrc.toLowerCase() === "your location" ||
-    trimmedSrc.toLowerCase() === "your current location";
-
-  let originCoord: [number, number] | null = null;
-  let source: string;
-
-  if (isGpsOrigin && userCoord) {
-    originCoord = userCoord;
-    const nearest = findNearestCity(userCoord[0], userCoord[1]);
-    source = nearest.city;
-  } else {
-    source =
-      Object.keys(CITY_COORDS).find(
-        (c) => c.toLowerCase() === trimmedSrc.toLowerCase()
-      ) || trimmedSrc;
-
-    if (userCoord && (trimmedSrc.toLowerCase() === "your location" || isGpsOrigin)) {
-      originCoord = userCoord;
-    }
+  const origin = getEndpoint(sourceInput, "Source", userCoord);
+  const target = getEndpoint(destinationInput, "Destination", userCoord);
+  if (sameCoordinate(origin.gps ?? CITY_COORDS[origin.city], target.gps ?? CITY_COORDS[target.city])) {
+    throw new RouteInputError("Source and destination cannot be the same", 400);
   }
 
-  const trimmedDest = destinationInput.trim();
-  const isGpsDest =
-    trimmedDest.toLowerCase().includes("location") ||
-    trimmedDest.toLowerCase().includes("gps") ||
-    trimmedDest.toLowerCase() === "my location" ||
-    trimmedDest.toLowerCase() === "your location" ||
-    trimmedDest.toLowerCase() === "your current location";
-
-  let destCoord: [number, number] | null = null;
-  let destination: string;
-
-  if (isGpsDest && userCoord) {
-    destCoord = userCoord;
-    const nearest = findNearestCity(userCoord[0], userCoord[1]);
-    destination = nearest.city;
-  } else {
-    destination =
-      Object.keys(CITY_COORDS).find(
-        (c) => c.toLowerCase() === trimmedDest.toLowerCase()
-      ) || trimmedDest;
-  }
-
-  const primary = dijkstra(source, destination);
+  const primary = dijkstra(origin.city, target.city);
   if (!primary) {
-    throw new Error(`No connected highway route found between ${source} and ${destination}`);
+    throw new RouteInputError(`No connected highway route found between ${origin.city} and ${target.city}`, 404);
   }
 
-  const coordinates: [number, number][] = primary.path.map(
-    (city) => CITY_COORDS[city] || [28.6139, 77.209]
-  );
+  const alternate = findAlternate(primary);
+  const [main, alternative] = await Promise.all([
+    planRoute(primary, origin.gps, target.gps),
+    alternate && planRoute(alternate, origin.gps, target.gps, OSRM_BASE !== DEMO_OSRM),
+  ]);
 
-  // If user selected GPS current location as start, anchor first coordinate to exact GPS position!
-  if (originCoord) {
-    coordinates[0] = originCoord;
-    primary.path[0] = "Your Location";
-  }
-
-  if (destCoord) {
-    coordinates[coordinates.length - 1] = destCoord;
-    primary.path[primary.path.length - 1] = "Your Location";
-  }
-
-  let geometry = coordinates;
-  let distanceKm = primary.distance;
-  let timeStr = formatDuration((distanceKm / 70) * 3600);
-  let osrmTime: string | null = null;
-  let steps: RouteStep[] = [];
-
-  // Query project-osrm with 4s timeout for actual highway curves and instructions
-  try {
-    const waypoints = coordinates.map((c) => `${c[1]},${c[0]}`).join(";");
-    const url = `https://router.project-osrm.org/route/v1/driving/${waypoints}?overview=full&geometries=geojson&steps=true`;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timeoutId);
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.routes?.[0]) {
-        const route = data.routes[0];
-        geometry = route.geometry.coordinates.map(([lon, lat]: [number, number]) => [lat, lon]);
-        distanceKm = Number((route.distance / 1000).toFixed(2));
-        osrmTime = formatDuration(route.duration);
-        timeStr = formatDuration(route.duration * 1.1); // Add 10% toll plaza and traffic buffer
-
-        for (const leg of route.legs || []) {
-          for (const s of leg.steps || []) {
-            const stepDist = Number((s.distance / 1000).toFixed(2));
-            if (stepDist >= 0.1 || s.maneuver?.type === "arrive" || s.maneuver?.type === "depart") {
-              const name = s.name ? ` onto ${s.name}` : "";
-              const mod = s.maneuver?.modifier ? ` ${s.maneuver.modifier}` : "";
-              const instruction =
-                s.maneuver?.type === "arrive"
-                  ? `Arrive at destination`
-                  : s.maneuver?.type === "depart"
-                  ? `Depart from ${source}`
-                  : `Turn${mod}${name}`;
-
-              steps.push({
-                instruction,
-                distance_km: stepDist,
-                type: s.maneuver?.type,
-                modifier: s.maneuver?.modifier,
-              });
-            }
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("OSRM direct lookup notice:", err);
-  }
-
-  // Fallback default steps if OSRM unavailable
-  if (steps.length === 0) {
-    primary.path.forEach((city, idx) => {
-      if (idx === 0) {
-        steps.push({ instruction: `Depart from ${city}`, distance_km: 0, type: "depart" });
-      } else if (idx === primary.path.length - 1) {
-        steps.push({ instruction: `Arrive in ${city}`, distance_km: distanceKm, type: "arrive" });
-      } else {
-        steps.push({ instruction: `Continue through ${city}`, distance_km: 0, type: "continue" });
-      }
-    });
-  }
-
-  // Find genuine alternative route by temporarily penalizing the first major edge
-  const alternateRoutes: string[][] = [];
-  const alternateDetails: AlternateRouteDetail[] = [];
-
-  if (primary.path.length >= 3) {
-    const excluded = new Set<string>();
-    const edgeKey = [primary.path[0], primary.path[1]].sort().join("-");
-    excluded.add(edgeKey);
-
-    const alt = dijkstra(source, destination, excluded);
-    if (alt && alt.path.join("-") !== primary.path.join("-")) {
-      alternateRoutes.push(alt.path);
-      const altDist = alt.distance;
-      const altCoords = alt.path.map((c) => CITY_COORDS[c] || [28.6139, 77.209]);
-      alternateDetails.push({
-        path: alt.path,
-        distance: altDist,
-        time: formatDuration((altDist / 68) * 3600),
-        hours: Number((altDist / 68).toFixed(2)),
-        method: "highway_dijkstra",
-        coordinates: altCoords,
-      });
-    }
-  }
-
-  const predictedHours = Number((distanceKm / 70).toFixed(2));
-
+  const { method, hours, osrm_time, ...plan } = main;
   return {
-    path: primary.path,
-    distance: distanceKm,
-    time: timeStr,
-    coordinates,
-    geometry,
-    steps,
-    alternate_routes: alternateRoutes,
-    alternate_route_details: alternateDetails,
-    prediction_method: "calibrated_road_network",
-    predicted_hours: predictedHours,
-    ml_estimated_time: timeStr,
-    osrm_estimated_time: osrmTime,
-    source,
-    destination,
+    ...plan,
+    alternate_routes: alternative ? [alternative.path] : [],
+    alternate_route_details: alternative ? [alternative] : [],
+    prediction_method: method,
+    predicted_hours: hours,
+    ml_estimated_time: formatDuration((plan.distance / 70) * 3600),
+    osrm_estimated_time: osrm_time,
+    source: origin.city,
+    destination: target.city,
   };
 }

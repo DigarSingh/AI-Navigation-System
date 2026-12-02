@@ -5,17 +5,17 @@ import NavigationForm from "@/components/NavigationForm";
 import MapView from "@/components/MapView";
 import RouteDetails from "@/components/RouteDetails";
 import NavigationHUD from "@/components/NavigationHUD";
-import { findNearestCity, ALL_CITIES } from "@/lib/cities";
+import { CITY_COORDS, findNearestCity, isGpsLocation } from "@/lib/cities";
+import { bearing, canNavigateRoute, createRouteTracker, distanceMeters, smoothBearing } from "@/lib/navigation";
+import type { RouteProgress } from "@/lib/navigation";
 import {
   Compass,
   Sun,
   Moon,
-  List,
   Map as MapIcon,
   ChevronDown,
   ChevronUp,
   Navigation,
-  CheckCircle2,
 } from "lucide-react";
 
 export interface AlternateRouteDetail {
@@ -24,8 +24,11 @@ export interface AlternateRouteDetail {
   time: string;
   hours: number;
   method: string;
+  osrm_time?: string | null;
   coordinates?: [number, number][];
   geometry?: [number, number][];
+  geometry_is_approximate?: boolean;
+  steps?: RouteStep[];
 }
 
 export interface RouteStep {
@@ -34,6 +37,7 @@ export interface RouteStep {
   duration?: string;
   type?: string;
   modifier?: string;
+  location?: [number, number];
 }
 
 export interface RouteData {
@@ -42,6 +46,7 @@ export interface RouteData {
   time: string;
   coordinates: [number, number][];
   geometry?: [number, number][];
+  geometry_is_approximate?: boolean;
   steps?: RouteStep[];
   alternate_routes?: string[][];
   alternate_route_details?: AlternateRouteDetail[];
@@ -53,39 +58,22 @@ export interface RouteData {
   destination?: string;
 }
 
-function computeHeading(c1: [number, number], c2: [number, number]): number {
-  const dLon = ((c2[1] - c1[1]) * Math.PI) / 180;
-  const lat1 = (c1[0] * Math.PI) / 180;
-  const lat2 = (c2[0] * Math.PI) / 180;
-  const y = Math.sin(dLon) * Math.cos(lat2);
-  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(dLon);
-  const brng = (Math.atan2(y, x) * 180) / Math.PI;
-  return (brng + 360) % 360;
+const GPS_LOCATION = "Your Location";
+
+function routeSteps(route: RouteData): RouteStep[] {
+  if (route.steps?.length) return route.steps;
+
+  return route.path.map((city, index) => ({
+    instruction: index === 0 ? `Depart from ${city}` :
+      index === route.path.length - 1 ? `Arrive in ${city}` : `Continue through ${city}`,
+    distance_km: 0,
+    location: route.coordinates[index],
+  }));
 }
 
-function smoothHeading(current: number, target: number, factor = 0.25): number {
-  let diff = (target - current + 360) % 360;
-  if (diff > 180) diff -= 360;
-  return (current + diff * factor + 360) % 360;
-}
-
-function computeHaversineDistanceMeters(
-  lat1: number,
-  lon1: number,
-  lat2: number,
-  lon2: number
-): number {
-  const R = 6371000;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
+function applyThemeClass(theme: "light" | "dark") {
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  document.body.classList.toggle("dark", theme === "dark");
 }
 
 export default function Home() {
@@ -98,9 +86,9 @@ export default function Home() {
 
   // GPS real-time user location state
   const [userLocation, setUserLocation] = useState<[number, number] | null>(null);
-  const [isUsingGpsSource, setIsUsingGpsSource] = useState(false);
   const [locating, setLocating] = useState(false);
-  const [externalSource, setExternalSource] = useState("");
+  const [formValues, setFormValues] = useState({ source: "", destination: "" });
+  const [gpsSelectionVersion, setGpsSelectionVersion] = useState(0);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
 
   // Mobile drawer / sheet visibility toggle
@@ -109,56 +97,44 @@ export default function Home() {
   // Turn-by-Turn Live GPS Navigation Mode state
   const [isNavigating, setIsNavigating] = useState(false);
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
+  const [progress, setProgress] = useState<RouteProgress | null>(null);
+  const [isOffRoute, setIsOffRoute] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [activeCarPosition, setActiveCarPosition] = useState<[number, number] | null>(null);
   const [carHeading, setCarHeading] = useState(0);
-  const [currentSpeedKmh, setCurrentSpeedKmh] = useState<number | null>(0);
-  const [speedStatus, setSpeedStatus] = useState<"sensor" | "calculated" | "unavailable">("sensor");
+  const [currentSpeedKmh, setCurrentSpeedKmh] = useState<number | null>(null);
+  const [speedStatus, setSpeedStatus] = useState<"sensor" | "calculated" | "unavailable">("unavailable");
   const [gpsLost, setGpsLost] = useState(false);
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
   const [isMapFollowActive, setIsMapFollowActive] = useState(true);
 
   const watchIdRef = useRef<number | null>(null);
-  const lastGpsPointRef = useRef<{ lat: number; lon: number; time: number } | null>(null);
+  const gpsRequestRef = useRef(0);
+  const voiceEnabledRef = useRef(true);
+  const routeRequestRef = useRef<AbortController | null>(null);
   const touchStartYRef = useRef<number | null>(null);
 
-  // Initialize theme on mount from localStorage or system preference
+  const steps = displayedRouteData ? routeSteps(displayedRouteData) : [];
+  const isRoutePreview = Boolean(displayedRouteData && !canNavigateRoute(displayedRouteData));
+
   useEffect(() => {
-    const savedTheme = localStorage.getItem("ai_nav_theme") as "light" | "dark" | null;
-    const systemPrefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const initialTheme = savedTheme || (systemPrefersDark ? "dark" : "light");
+    const themeFrame = window.requestAnimationFrame(() => {
+      const savedTheme = localStorage.getItem("ai_nav_theme");
+      const systemPrefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const initialTheme = savedTheme === "dark" || savedTheme === "light"
+        ? savedTheme : systemPrefersDark ? "dark" : "light";
+      setTheme(initialTheme);
+      applyThemeClass(initialTheme);
+    });
 
-    setTheme(initialTheme);
-    applyThemeClass(initialTheme);
-
-    // Auto-detect with device GPS if browser permission is already granted
-    if (typeof window !== "undefined" && navigator.permissions && navigator.permissions.query) {
-      navigator.permissions
-        .query({ name: "geolocation" })
-        .then((permissionStatus) => {
-          if (permissionStatus.state === "granted") {
-            handleLocateMe();
-          }
-          permissionStatus.onchange = () => {
-            if (permissionStatus.state === "granted") {
-              handleLocateMe();
-            }
-          };
-        })
-        .catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => {
+      window.cancelAnimationFrame(themeFrame);
+      gpsRequestRef.current += 1;
+      routeRequestRef.current?.abort();
+      if (watchIdRef.current !== null) navigator.geolocation?.clearWatch(watchIdRef.current);
+      window.speechSynthesis?.cancel();
+    };
   }, []);
-
-  const applyThemeClass = (newTheme: "light" | "dark") => {
-    if (newTheme === "dark") {
-      document.documentElement.classList.add("dark");
-      document.body.classList.add("dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-      document.body.classList.remove("dark");
-    }
-  };
 
   const toggleTheme = () => {
     const nextTheme = theme === "light" ? "dark" : "light";
@@ -169,7 +145,7 @@ export default function Home() {
 
   // Web Speech API - Voice Guidance
   const speakInstruction = (text: string) => {
-    if (!voiceEnabled || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (!voiceEnabledRef.current || !("speechSynthesis" in window)) return;
     try {
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
@@ -182,400 +158,187 @@ export default function Home() {
     }
   };
 
-  // Helper to apply detected coordinates to map and form
-  const applyDetectedLocation = (latitude: number, longitude: number, label: string) => {
-    setUserLocation([latitude, longitude]);
-    const nearest = findNearestCity(latitude, longitude);
-    setExternalSource("Your Location");
-    setIsUsingGpsSource(true);
-    setGpsNotice(
-      `${label}: Active (${nearest.city} hub • ${latitude.toFixed(4)}° N, ${longitude.toFixed(4)}° E)`
-    );
-    setLocating(false);
-  };
-
-  // Trigger automatic device GPS detection without manual modals
   const handleLocateMe = () => {
-    setLocating(true);
-    setGpsNotice("Acquiring real-time position with device GPS...");
-
-    if (typeof window === "undefined" || !navigator.geolocation) {
-      setGpsNotice("Geolocation is not supported by your browser.");
-      setLocating(false);
+    if (!navigator.geolocation) {
+      setGpsNotice("Device location requires a browser with geolocation on HTTPS or localhost.");
       return;
     }
 
-    let resolved = false;
-    let watchId: number | null = null;
+    const requestId = ++gpsRequestRef.current;
+    setLocating(true);
+    setGpsNotice("Acquiring device location…");
 
-    const stopTracking = () => {
-      if (watchId !== null) {
-        navigator.geolocation.clearWatch(watchId);
-        watchId = null;
+    const onSuccess = ({ coords }: GeolocationPosition) => {
+      if (requestId !== gpsRequestRef.current) return;
+      const { latitude, longitude } = coords;
+      const nearest = findNearestCity(latitude, longitude);
+      setUserLocation([latitude, longitude]);
+      setFormValues((values) => ({ ...values, source: GPS_LOCATION }));
+      setGpsSelectionVersion((version) => version + 1);
+      setGpsNotice(`GPS location acquired near ${nearest.city}.`);
+      setLocating(false);
+    };
+    const onError = (positionError: GeolocationPositionError) => {
+      if (requestId !== gpsRequestRef.current) return;
+      setGpsNotice(positionError.code === positionError.PERMISSION_DENIED
+        ? "Allow location access in your browser and try again."
+        : "Could not acquire device location. Check your device settings and try again.");
+      setLocating(false);
+    };
+
+    navigator.geolocation.getCurrentPosition(onSuccess, (positionError) => {
+      if (requestId !== gpsRequestRef.current) return;
+      if (positionError.code === positionError.PERMISSION_DENIED) {
+        onError(positionError);
+        return;
       }
-    };
-
-    const handleSuccess = (pos: GeolocationPosition) => {
-      if (resolved) return;
-      resolved = true;
-      stopTracking();
-      const { latitude, longitude } = pos.coords;
-      applyDetectedLocation(latitude, longitude, "Device GPS");
-    };
-
-    const handleError = (err: GeolocationPositionError) => {
-      if (resolved) return;
-      // If initial getCurrentPosition fails or times out, try watchPosition with standard accuracy
-      if (watchId === null) {
-        watchId = navigator.geolocation.watchPosition(
-          handleSuccess,
-          (watchErr) => {
-            if (resolved) return;
-            resolved = true;
-            stopTracking();
-            let msg = "Could not acquire device GPS.";
-            if (watchErr.code === watchErr.PERMISSION_DENIED) {
-              msg = "Location permission blocked. Please allow location access in your browser address bar.";
-            } else if (watchErr.code === watchErr.TIMEOUT) {
-              msg = "GPS request timed out. Please click GPS to retry.";
-            } else if (watchErr.code === watchErr.POSITION_UNAVAILABLE) {
-              msg = "Device location unavailable. Please ensure device location/Wi-Fi is enabled.";
-            }
-            setGpsNotice(msg);
-            setLocating(false);
-          },
-          { enableHighAccuracy: false, timeout: 25000, maximumAge: 60000 }
-        );
-      }
-    };
-
-    // Attempt 1: High accuracy GPS with 15s timeout
-    navigator.geolocation.getCurrentPosition(
-      handleSuccess,
-      handleError,
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-    );
+      navigator.geolocation.getCurrentPosition(onSuccess, onError, {
+        enableHighAccuracy: false, timeout: 10_000, maximumAge: 30_000,
+      });
+    }, { enableHighAccuracy: true, timeout: 10_000, maximumAge: 0 });
   };
 
-  // Start Live Turn-by-Turn GPS Navigation Mode
-  const handleStartNavigation = () => {
-    if (!displayedRouteData) return;
+  const stopNavigationWatch = () => {
+    if (watchIdRef.current !== null) {
+      navigator.geolocation?.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+  };
 
+  const handleStartNavigation = () => {
+    if (!displayedRouteData || loading) return;
+    const geometry = displayedRouteData.geometry?.length
+      ? displayedRouteData.geometry : displayedRouteData.coordinates;
+    const start = geometry[0];
+    if (!start) return;
+
+    stopNavigationWatch();
     setIsNavigating(true);
     setCurrentStepIndex(0);
     setIsMobilePanelOpen(false);
     setIsMapFollowActive(true);
+    setProgress(null);
+    setIsOffRoute(false);
     setGpsLost(false);
+    setGpsAccuracy(null);
+    setCurrentSpeedKmh(null);
+    setSpeedStatus("unavailable");
+    setActiveCarPosition(start);
+    setCarHeading(geometry[1] ? bearing(start, geometry[1]) : 0);
 
-    // When origin is GPS current location, start car position directly from userLocation
-    const isGpsOrigin =
-      isUsingGpsSource ||
-      (displayedRouteData.path &&
-        displayedRouteData.path[0]?.toLowerCase().includes("location"));
-
-    const startingPoint: [number, number] =
-      isGpsOrigin && userLocation
-        ? userLocation
-        : displayedRouteData.geometry && displayedRouteData.geometry.length > 0
-        ? displayedRouteData.geometry[0]
-        : displayedRouteData.coordinates[0];
-
-    setActiveCarPosition(startingPoint);
-
-    // Initial vehicle heading oriented down the road
-    if (displayedRouteData.geometry && displayedRouteData.geometry.length > 1) {
-      const heading = computeHeading(
-        displayedRouteData.geometry[0],
-        displayedRouteData.geometry[1]
-      );
-      setCarHeading(heading);
-    } else if (
-      displayedRouteData.coordinates &&
-      displayedRouteData.coordinates.length > 1
-    ) {
-      const heading = computeHeading(
-        displayedRouteData.coordinates[0],
-        displayedRouteData.coordinates[1]
-      );
-      setCarHeading(heading);
+    if (isRoutePreview) return;
+    speakInstruction(steps[0].instruction);
+    if (!navigator.geolocation) {
+      setGpsLost(true);
+      return;
     }
 
-    const firstInstruction =
-      displayedRouteData.steps && displayedRouteData.steps.length > 0
-        ? displayedRouteData.steps[0].instruction
-        : `Head towards ${displayedRouteData.path[1] || displayedRouteData.path[0]}`;
+    const track = createRouteTracker(geometry, steps);
+    let previous: { position: [number, number]; timestamp: number } | null = null;
+    let announcedStep = 0;
+    let arrivalAnnounced = false;
+    const watchId = navigator.geolocation.watchPosition(
+      ({ coords, timestamp }) => {
+        if (watchIdRef.current !== watchId) return;
+        const position: [number, number] = [coords.latitude, coords.longitude];
+        setGpsAccuracy(coords.accuracy);
+        setGpsLost(false);
+        setActiveCarPosition(position);
 
-    speakInstruction(
-      `Starting live navigation towards ${
-        displayedRouteData.destination || "destination"
-      }. ${firstInstruction}`
-    );
-
-    setCurrentSpeedKmh(0);
-    setSpeedStatus("sensor");
-    lastGpsPointRef.current = null;
-
-    // Real device GPS tracking via Geolocation watchPosition
-    if (typeof window !== "undefined" && navigator.geolocation) {
-      if (watchIdRef.current !== null) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-      }
-
-      watchIdRef.current = navigator.geolocation.watchPosition(
-        (pos) => {
-          const lat = pos.coords.latitude;
-          const lon = pos.coords.longitude;
-          const accuracy = pos.coords.accuracy;
-          const now = Date.now();
-
-          setGpsAccuracy(accuracy);
-          setGpsLost(false);
-          setActiveCarPosition([lat, lon]);
-
-          // Heading calculation:
-          // 1. If device provides valid hardware heading and is moving (> 0.8 m/s), use it:
-          let newHeading: number | null = null;
-          if (
-            pos.coords.heading !== null &&
-            !isNaN(pos.coords.heading) &&
-            pos.coords.heading >= 0 &&
-            (pos.coords.speed ?? 0) > 0.8
-          ) {
-            newHeading = pos.coords.heading;
-          } else if (lastGpsPointRef.current) {
-            // 2. Fallback to bearing between consecutive valid GPS positions (if displacement >= 3m)
-            const distM = computeHaversineDistanceMeters(
-              lastGpsPointRef.current.lat,
-              lastGpsPointRef.current.lon,
-              lat,
-              lon
-            );
-            if (distM >= 3.0) {
-              newHeading = computeHeading(
-                [lastGpsPointRef.current.lat, lastGpsPointRef.current.lon],
-                [lat, lon]
-              );
-            }
-          }
-
-          if (newHeading !== null) {
-            setCarHeading((prev) => smoothHeading(prev, newHeading!, 0.35));
-          }
-
-          // Real-time GPS Speed:
-          if (
-            pos.coords.speed !== null &&
-            !isNaN(pos.coords.speed) &&
-            pos.coords.speed >= 0
-          ) {
-            // Filter stationary GPS jitter (< 0.5 m/s)
-            if (pos.coords.speed < 0.5) {
-              setCurrentSpeedKmh(0);
-              setSpeedStatus("sensor");
-            } else {
-              const speedKmh = Math.round(pos.coords.speed * 3.6);
-              setCurrentSpeedKmh(Math.min(speedKmh, 180));
-              setSpeedStatus("sensor");
-            }
-          } else if (lastGpsPointRef.current) {
-            // Timestamped fallback from delta distance over delta time
-            const dtSeconds = (now - lastGpsPointRef.current.time) / 1000;
-            if (dtSeconds >= 1.0 && dtSeconds < 30) {
-              const distM = computeHaversineDistanceMeters(
-                lastGpsPointRef.current.lat,
-                lastGpsPointRef.current.lon,
-                lat,
-                lon
-              );
-              // Ignore stationary jitter (< 2.5m displacement)
-              if (distM >= 2.5) {
-                const calculatedSpeed = Math.round((distM / dtSeconds) * 3.6);
-                setCurrentSpeedKmh(Math.min(calculatedSpeed, 180));
-                setSpeedStatus("calculated");
-              } else {
-                setCurrentSpeedKmh(0);
-                setSpeedStatus("sensor");
-              }
-            }
-          } else {
-            setCurrentSpeedKmh(0);
-            setSpeedStatus("sensor");
-          }
-
-          lastGpsPointRef.current = { lat, lon, time: now };
-        },
-        (err) => {
-          console.warn("Live GPS tracking notice:", err);
-          setGpsLost(true);
+        const displacement = previous ? distanceMeters(previous.position, position) : 0;
+        const seconds = previous ? (timestamp - previous.timestamp) / 1000 : 0;
+        const reliableDisplacement = displacement >= Math.max(3, coords.accuracy / 2);
+        const sensorSpeed = coords.speed;
+        if (sensorSpeed !== null && Number.isFinite(sensorSpeed) && sensorSpeed >= 0) {
+          setCurrentSpeedKmh(sensorSpeed < 0.5 ? 0 : Math.round(sensorSpeed * 3.6));
+          setSpeedStatus("sensor");
+        } else if (seconds >= 1 && seconds < 30 && coords.accuracy <= 40) {
+          setCurrentSpeedKmh(reliableDisplacement ? Math.round(displacement / seconds * 3.6) : 0);
+          setSpeedStatus("calculated");
+        } else if (seconds <= 0 || seconds >= 30 || coords.accuracy > 40) {
+          setCurrentSpeedKmh(null);
           setSpeedStatus("unavailable");
-        },
-        { enableHighAccuracy: true, timeout: 20000, maximumAge: 1000 }
-      );
-    }
+        }
+
+        const heading = coords.heading;
+        if (heading !== null && Number.isFinite(heading) && heading >= 0 && (sensorSpeed ?? 0) > 0.8) {
+          setCarHeading((current) => smoothBearing(current, heading));
+        } else if (previous && reliableDisplacement) {
+          const target = bearing(previous.position, position);
+          setCarHeading((current) => smoothBearing(current, target));
+        }
+        if (!previous || seconds >= 1) previous = { position, timestamp };
+
+        if (!track || coords.accuracy > 60 || arrivalAnnounced) return;
+        const next = track(position, coords.accuracy);
+        setIsOffRoute(!next);
+        if (!next) return;
+        setProgress(next);
+
+        if (next.stepIndex !== announcedStep) {
+          announcedStep = next.stepIndex;
+          setCurrentStepIndex(next.stepIndex);
+          if (!next.arrived && steps[next.stepIndex].type !== "arrive") {
+            speakInstruction(steps[next.stepIndex].instruction);
+          }
+        }
+        if (next.arrived) {
+          arrivalAnnounced = true;
+          speakInstruction("You have arrived at your destination.");
+        }
+      },
+      () => {
+        if (watchIdRef.current !== watchId) return;
+        previous = null;
+        setGpsLost(true);
+        setCurrentSpeedKmh(null);
+        setSpeedStatus("unavailable");
+      },
+      { enableHighAccuracy: true, timeout: 20_000, maximumAge: 1000 }
+    );
+    watchIdRef.current = watchId;
   };
 
-  // Exit Navigation Mode
   const handleExitNavigation = () => {
+    stopNavigationWatch();
+    window.speechSynthesis?.cancel();
     setIsNavigating(false);
-    setCurrentSpeedKmh(0);
-    setSpeedStatus("sensor");
-    setGpsLost(false);
-    setIsMapFollowActive(true);
-    lastGpsPointRef.current = null;
-    if (watchIdRef.current !== null && navigator.geolocation) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
   };
 
-  // Next / Prev Step Controls
-  const handleNextStep = () => {
-    if (!displayedRouteData?.steps) return;
-    if (currentStepIndex < displayedRouteData.steps.length - 1) {
-      const nextIdx = currentStepIndex + 1;
-      setCurrentStepIndex(nextIdx);
-      speakInstruction(displayedRouteData.steps[nextIdx].instruction);
-
-      // Advance vehicle position and heading along road geometry
-      if (displayedRouteData.geometry && displayedRouteData.geometry.length > 1) {
-        const fraction = nextIdx / (displayedRouteData.steps.length - 1);
-        const geoIdx = Math.min(
-          Math.floor(fraction * (displayedRouteData.geometry.length - 1)),
-          displayedRouteData.geometry.length - 1
-        );
-        const coord = displayedRouteData.geometry[geoIdx];
-        setActiveCarPosition(coord);
-        if (geoIdx < displayedRouteData.geometry.length - 1) {
-          const heading = computeHeading(
-            coord,
-            displayedRouteData.geometry[geoIdx + 1]
-          );
-          setCarHeading(heading);
-        }
-      }
-    }
-  };
-
-  const handlePrevStep = () => {
-    if (!displayedRouteData?.steps) return;
-    if (currentStepIndex > 0) {
-      const prevIdx = currentStepIndex - 1;
-      setCurrentStepIndex(prevIdx);
-      speakInstruction(displayedRouteData.steps[prevIdx].instruction);
-
-      // Move vehicle position and heading back along road geometry
-      if (displayedRouteData.geometry && displayedRouteData.geometry.length > 1) {
-        const fraction = prevIdx / (displayedRouteData.steps.length - 1);
-        const geoIdx = Math.min(
-          Math.floor(fraction * (displayedRouteData.geometry.length - 1)),
-          displayedRouteData.geometry.length - 1
-        );
-        const coord = displayedRouteData.geometry[geoIdx];
-        setActiveCarPosition(coord);
-        if (geoIdx < displayedRouteData.geometry.length - 1) {
-          const heading = computeHeading(
-            coord,
-            displayedRouteData.geometry[geoIdx + 1]
-          );
-          setCarHeading(heading);
-        }
+  const showStep = (index: number) => {
+    const step = steps[index];
+    if (!step) return;
+    setCurrentStepIndex(index);
+    if (watchIdRef.current === null) {
+      if (!isRoutePreview) speakInstruction(step.instruction);
+      if (step.location) {
+        setActiveCarPosition(step.location);
+        const nextLocation = steps[index + 1]?.location;
+        if (nextLocation) setCarHeading(bearing(step.location, nextLocation));
       }
     }
   };
 
   const handleToggleVoice = () => {
-    const nextVoice = !voiceEnabled;
-    setVoiceEnabled(nextVoice);
-    if (!nextVoice && typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-  };
-
-  // Clean up GPS tracking on unmount
-  useEffect(() => {
-    return () => {
-      if (watchIdRef.current !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-      }
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
-    };
-  }, []);
-
-  // Coordinate lookup for path waypoints
-  const getCoordinatesForPath = (
-    path: string[],
-    fallbackCoords: [number, number][]
-  ): [number, number][] => {
-    if (!optimalRouteData) return fallbackCoords;
-    const cityCoordMap = new Map<string, [number, number]>();
-    optimalRouteData.path.forEach((city, idx) => {
-      if (optimalRouteData.coordinates[idx]) {
-        cityCoordMap.set(city, optimalRouteData.coordinates[idx]);
-      }
-    });
-
-    const coords: [number, number][] = [];
-    for (let i = 0; i < path.length; i++) {
-      const city = path[i];
-      if (
-        i === 0 &&
-        (isUsingGpsSource || city.toLowerCase().includes("location")) &&
-        userLocation
-      ) {
-        coords.push(userLocation);
-      } else if (
-        i === path.length - 1 &&
-        city.toLowerCase().includes("location") &&
-        userLocation
-      ) {
-        coords.push(userLocation);
-      } else {
-        const c = cityCoordMap.get(city);
-        if (c) {
-          coords.push(c);
-        }
-      }
-    }
-    return coords.length === path.length ? coords : fallbackCoords;
+    voiceEnabledRef.current = !voiceEnabledRef.current;
+    setVoiceEnabled(voiceEnabledRef.current);
+    if (!voiceEnabledRef.current) window.speechSynthesis?.cancel();
   };
 
   const handleFindRoute = async (source: string, destination: string) => {
+    routeRequestRef.current?.abort();
+    const controller = new AbortController();
+    routeRequestRef.current = controller;
+    setFormValues({ source, destination });
     setLoading(true);
     setError(null);
-    setOptimalRouteData(null);
-    setDisplayedRouteData(null);
-    setIsAlternateSelected(false);
-    setIsNavigating(false);
-
-    // Check if source or destination represents GPS location
-    const isGpsOrigin =
-      isUsingGpsSource ||
-      source.trim().toLowerCase() === "your location" ||
-      source.trim().toLowerCase().includes("gps") ||
-      source.trim().toLowerCase().includes("current location") ||
-      source.trim().toLowerCase().includes("my location");
-
-    const isGpsDestination =
-      destination.trim().toLowerCase() === "your location" ||
-      destination.trim().toLowerCase().includes("gps") ||
-      destination.trim().toLowerCase().includes("current location") ||
-      destination.trim().toLowerCase().includes("my location");
-
-    setIsUsingGpsSource(isGpsOrigin);
 
     try {
-      const bodyPayload: {
-        source: string;
-        destination: string;
-        userCoord?: [number, number];
-      } = { source, destination };
-
-      if ((isGpsOrigin || isGpsDestination) && userLocation) {
+      const bodyPayload: { source: string; destination: string; userCoord?: [number, number] } = {
+        source, destination,
+      };
+      if (isGpsLocation(source) || isGpsLocation(destination)) {
+        if (!userLocation) throw new Error("Use the GPS button to select your current location first.");
         bodyPayload.userCoord = userLocation;
       }
 
@@ -585,56 +348,66 @@ export default function Home() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify(bodyPayload),
+        signal: controller.signal,
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
+      if (controller.signal.aborted) return;
 
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to find route");
+      if (!response.ok || !data?.path?.length || !data?.coordinates?.length) {
+        throw new Error(data?.error || "The route service could not return a route. Try again.");
       }
 
+      setIsAlternateSelected(false);
       setOptimalRouteData(data);
       setDisplayedRouteData(data);
       // On mobile, collapse details panel after finding route so map & route are immediately visible
       setIsMobilePanelOpen(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "An error occurred");
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : "Failed to find a route.");
+      }
     } finally {
-      setLoading(false);
+      if (routeRequestRef.current === controller) {
+        routeRequestRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const handleSelectAlternate = (alt: AlternateRouteDetail) => {
     if (!optimalRouteData) return;
 
-    const altCoords =
-      alt.coordinates && alt.coordinates.length > 0
-        ? alt.coordinates
-        : getCoordinatesForPath(alt.path, optimalRouteData.coordinates);
-
-    const altGeometry =
-      alt.geometry && alt.geometry.length > alt.path.length
-        ? alt.geometry
-        : undefined;
+    const coordinates = alt.coordinates ?? alt.path.map((city, index) => {
+      if (isGpsLocation(city)) {
+        const originalIndex = index === 0 ? 0 : optimalRouteData.coordinates.length - 1;
+        return optimalRouteData.coordinates[originalIndex];
+      }
+      return CITY_COORDS[city];
+    });
+    if (coordinates.some((coordinate) => !coordinate)) return;
 
     setDisplayedRouteData({
       ...optimalRouteData,
       path: alt.path,
       distance: alt.distance,
       time: alt.time,
-      coordinates: altCoords,
-      geometry: altGeometry,
+      coordinates,
+      geometry: alt.geometry ?? coordinates,
+      geometry_is_approximate: alt.geometry_is_approximate ?? !alt.steps?.length,
+      steps: alt.steps,
+      predicted_hours: alt.hours,
+      ml_estimated_time: alt.method === "ml_random_forest" ? alt.time : undefined,
+      osrm_estimated_time: alt.osrm_time,
       prediction_method: alt.method,
     });
     setIsAlternateSelected(true);
-    setIsNavigating(false);
   };
 
   const handleResetToOptimal = () => {
     if (!optimalRouteData) return;
     setDisplayedRouteData(optimalRouteData);
     setIsAlternateSelected(false);
-    setIsNavigating(false);
   };
 
   const handleRecenterMap = () => {
@@ -709,7 +482,7 @@ export default function Home() {
                   {locating
                     ? "Acquiring GPS..."
                     : userLocation
-                    ? `📍 ${externalSource || "GPS Active"}`
+                    ? "GPS Active"
                     : "Detect Device GPS"}
                 </span>
               </button>
@@ -763,7 +536,10 @@ export default function Home() {
               <NavigationForm
                 onSubmit={handleFindRoute}
                 loading={loading}
-                externalSource={externalSource}
+                externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
+                initialSource={formValues.source}
+                initialDestination={formValues.destination}
+                gpsSelectionVersion={gpsSelectionVersion}
                 externalGpsNotice={gpsNotice}
                 locating={locating}
                 onLocateMe={handleLocateMe}
@@ -783,7 +559,7 @@ export default function Home() {
                     onSelectAlternateRoute={handleSelectAlternate}
                     onResetToOptimal={handleResetToOptimal}
                     isAlternateSelected={isAlternateSelected}
-                    onStartNavigation={handleStartNavigation}
+                    onStartNavigation={loading ? undefined : handleStartNavigation}
                   />
                 </div>
               )}
@@ -796,7 +572,10 @@ export default function Home() {
               <NavigationForm
                 onSubmit={handleFindRoute}
                 loading={loading}
-                externalSource={externalSource}
+                externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
+                initialSource={formValues.source}
+                initialDestination={formValues.destination}
+                gpsSelectionVersion={gpsSelectionVersion}
                 externalGpsNotice={gpsNotice}
                 locating={locating}
                 onLocateMe={handleLocateMe}
@@ -857,10 +636,11 @@ export default function Home() {
                     <button
                       type="button"
                       onClick={handleStartNavigation}
+                      disabled={loading}
                       className="flex-1 py-3 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 active:from-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/30 touch-manipulation min-h-[46px]"
                     >
                       <Navigation className="w-4 h-4 fill-white" />
-                      <span>Start Navigation</span>
+                      <span>{isRoutePreview ? "Preview Route" : "Start Navigation"}</span>
                     </button>
                     <button
                       type="button"
@@ -875,14 +655,11 @@ export default function Home() {
               )}
 
               {/* EXPANDED FULL BOTTOM SHEET */}
-              {isMobilePanelOpen && (
-                <div
-                  onTouchStart={handleTouchStart}
-                  onTouchEnd={handleTouchEnd}
-                  className="absolute bottom-0 left-0 right-0 z-30 glass-panel rounded-t-3xl max-h-[82vh] h-[82vh] border-t border-white/70 dark:border-white/10 shadow-2xl flex flex-col transition-all duration-300 animate-in slide-in-from-bottom duration-250"
-                >
+              <div
+                className={`absolute bottom-0 left-0 right-0 z-30 glass-panel rounded-t-3xl max-h-[82vh] h-[82vh] border-t border-white/70 dark:border-white/10 shadow-2xl flex-col transition-all duration-300 animate-in slide-in-from-bottom duration-250 ${isMobilePanelOpen ? "flex" : "hidden"}`}
+              >
                   {/* Sheet Header with Drag Handle */}
-                  <div className="px-4 pt-2.5 pb-2 border-b border-white/40 dark:border-white/10 flex flex-col flex-shrink-0">
+                  <div onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd} className="px-4 pt-2.5 pb-2 border-b border-white/40 dark:border-white/10 flex flex-col flex-shrink-0">
                     <div
                       onClick={() => setIsMobilePanelOpen(false)}
                       className="w-12 h-1.5 rounded-full bg-slate-400/60 dark:bg-slate-500 mx-auto mb-2 cursor-pointer touch-manipulation"
@@ -908,7 +685,10 @@ export default function Home() {
                     <NavigationForm
                       onSubmit={handleFindRoute}
                       loading={loading}
-                      externalSource={externalSource}
+                      externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
+                      initialSource={formValues.source}
+                      initialDestination={formValues.destination}
+                      gpsSelectionVersion={gpsSelectionVersion}
                       externalGpsNotice={gpsNotice}
                       locating={locating}
                       onLocateMe={handleLocateMe}
@@ -926,54 +706,27 @@ export default function Home() {
                       onSelectAlternateRoute={handleSelectAlternate}
                       onResetToOptimal={handleResetToOptimal}
                       isAlternateSelected={isAlternateSelected}
-                      onStartNavigation={handleStartNavigation}
+                      onStartNavigation={loading ? undefined : handleStartNavigation}
                     />
                   </div>
-                </div>
-              )}
+              </div>
             </div>
           )}
 
           {/* Google Maps Turn-by-Turn Navigation HUD Overlay */}
           {isNavigating && displayedRouteData && (
             <NavigationHUD
-              steps={
-                displayedRouteData.steps && displayedRouteData.steps.length > 0
-                  ? displayedRouteData.steps
-                  : [
-                      {
-                        instruction: `Depart from ${displayedRouteData.path[0]}`,
-                        distance_km: 0,
-                        type: "depart",
-                      },
-                      {
-                        instruction: `Head towards ${
-                          displayedRouteData.destination ||
-                          displayedRouteData.path[displayedRouteData.path.length - 1]
-                        }`,
-                        distance_km: displayedRouteData.distance,
-                        type: "continue",
-                      },
-                      {
-                        instruction: `Arrive at destination in ${
-                          displayedRouteData.destination ||
-                          displayedRouteData.path[displayedRouteData.path.length - 1]
-                        }`,
-                        distance_km: 0,
-                        type: "arrive",
-                      },
-                    ]
-              }
+              steps={steps}
               currentStepIndex={currentStepIndex}
               totalDistanceKm={displayedRouteData.distance}
-              remainingDistanceKm={
-                (displayedRouteData.steps && displayedRouteData.steps.length > 0
-                  ? displayedRouteData.steps
-                      .slice(currentStepIndex)
-                      .reduce((sum, s) => sum + s.distance_km, 0)
-                  : displayedRouteData.distance) || displayedRouteData.distance
-              }
+              remainingDistanceKm={displayedRouteData.distance * (progress?.remainingFraction ?? 1)}
+              distanceToManeuverKm={progress?.stepIndex === currentStepIndex ? progress.distanceToManeuverKm : undefined}
+              remainingMinutes={displayedRouteData.predicted_hours === undefined ? undefined :
+                displayedRouteData.predicted_hours * 60 * (progress?.remainingFraction ?? 1)}
               estimatedTime={displayedRouteData.time}
+              isRoutePreview={isRoutePreview}
+              isOffRoute={isOffRoute}
+              arrived={progress?.arrived}
               voiceEnabled={voiceEnabled}
               sourceCity={displayedRouteData.path[0]}
               destinationCity={
@@ -986,8 +739,8 @@ export default function Home() {
               isMapFollowActive={isMapFollowActive}
               onRecenterMap={handleRecenterMap}
               onToggleVoice={handleToggleVoice}
-              onNextStep={handleNextStep}
-              onPrevStep={handlePrevStep}
+              onNextStep={() => showStep(currentStepIndex + 1)}
+              onPrevStep={() => showStep(currentStepIndex - 1)}
               onExitNavigation={handleExitNavigation}
             />
           )}

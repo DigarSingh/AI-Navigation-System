@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { RouteData, AlternateRouteDetail } from "@/app/page";
+import type { RouteData, AlternateRouteDetail } from "@/app/page";
+import { canNavigateRoute } from "@/lib/navigation";
 import {
   CheckCircle2,
   Car,
@@ -19,7 +20,6 @@ import {
   ChevronUp,
   Navigation,
   ArrowRight,
-  ExternalLink,
 } from "lucide-react";
 
 interface RouteDetailsProps {
@@ -53,7 +53,7 @@ const VEHICLES: Record<VehicleType, VehicleConfig> = {
   car: {
     label: "Car",
     unit: "L",
-    tollRatePerKm: 1.75, // Official NHAI FASTag 4-lane base + WPI rate (~₹1.75/km)
+    tollRatePerKm: 1.75,
     fuelOptions: {
       petrol: {
         efficiency: 16.5, // Real highway mileage ~16.5 km/L
@@ -70,7 +70,7 @@ const VEHICLES: Record<VehicleType, VehicleConfig> = {
   suv: {
     label: "SUV",
     unit: "L",
-    tollRatePerKm: 1.85, // NHAI FASTag LMV rate (~₹1.85/km)
+    tollRatePerKm: 1.85,
     fuelOptions: {
       petrol: {
         efficiency: 11.5, // Petrol SUV highway mileage ~11.5 km/L
@@ -89,14 +89,14 @@ const VEHICLES: Record<VehicleType, VehicleConfig> = {
     unit: "kWh",
     efficiency: 7.2, // ~138 Wh/km real highway consumption
     pricePerUnit: 19.5, // Commercial highway DC fast charger rate with GST
-    tollRatePerKm: 1.75, // Standard LMV FASTag rate
+    tollRatePerKm: 1.75,
   },
   bike: {
     label: "Bike",
     unit: "L",
     efficiency: 45.0, // Real highway mileage ~45 km/L
     pricePerUnit: 110.0, // Petrol rate: ₹110/L
-    tollRatePerKm: 0.0, // 100% EXEMPT from NHAI tolls under MoRTH rules!
+    tollRatePerKm: 0.0,
   },
 };
 
@@ -113,6 +113,7 @@ export default function RouteDetails({
     "directions"
   );
   const [showCostEstimator, setShowCostEstimator] = useState(true);
+  const hasLiveDirections = canNavigateRoute(routeData);
 
   const alternateDetails = routeData.alternate_route_details || [];
   const hasAlternates =
@@ -129,17 +130,14 @@ export default function RouteDetails({
     const fuelOpt = vehicle.fuelOptions[selectedFuelType];
     efficiency = fuelOpt.efficiency;
     pricePerUnit = fuelOpt.pricePerUnit;
-    fuelLabel =
-      selectedFuelType === "petrol"
-        ? "Petrol (₹110/L)"
-        : "Diesel (₹100/L)";
+    fuelLabel = fuelOpt.label;
   } else if (selectedVehicle === "bike") {
     fuelLabel = "Petrol (₹110/L)";
   } else if (selectedVehicle === "ev") {
     fuelLabel = "Electricity (₹19.50/kWh)";
   }
 
-  const fuelNeeded = Number((routeData.distance / efficiency).toFixed(1));
+  const fuelNeeded = routeData.distance / efficiency;
   const fuelCost = Math.round(fuelNeeded * pricePerUnit);
   const tollCost = Math.round(routeData.distance * vehicle.tollRatePerKm);
   const totalCost = fuelCost + tollCost;
@@ -181,7 +179,7 @@ export default function RouteDetails({
             </div>
 
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Connected across {routeData.path.length} cities on official corridor
+              {routeData.path.length} route waypoints
             </p>
           </div>
 
@@ -199,14 +197,21 @@ export default function RouteDetails({
 
       {/* Start Turn-by-Turn Navigation Action */}
       {onStartNavigation && (
-        <button
-          type="button"
-          onClick={onStartNavigation}
-          className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 active:from-emerald-800 active:to-teal-800 text-white font-black text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-xl shadow-emerald-600/30 hover:shadow-emerald-600/40 transition transform active:scale-[0.98]"
-        >
-          <Navigation className="w-5 h-5 fill-white" />
-          <span>Start Navigation (Turn-by-Turn)</span>
-        </button>
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={onStartNavigation}
+            className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 active:from-emerald-800 active:to-teal-800 text-white font-black text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-xl shadow-emerald-600/30 hover:shadow-emerald-600/40 transition transform active:scale-[0.98]"
+          >
+            <Navigation className="w-5 h-5 fill-white" />
+            <span>{hasLiveDirections ? "Start Navigation" : "Preview Route"}</span>
+          </button>
+          {!hasLiveDirections && (
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Street-level directions are unavailable for this route.
+            </p>
+          )}
+        </div>
       )}
 
       {/* Alternative Routes Switcher */}
@@ -386,7 +391,7 @@ export default function RouteDetails({
                     ₹{fuelCost.toLocaleString("en-IN")}
                   </p>
                   <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                    {fuelNeeded} {vehicle.unit}
+                    {fuelNeeded.toFixed(1)} {vehicle.unit}
                   </span>
                 </div>
               </div>
@@ -394,22 +399,16 @@ export default function RouteDetails({
               <div className="p-2.5 rounded-xl glass-card border border-white/60 dark:border-white/10">
                 <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 mb-1">
                   <Coins className="w-3.5 h-3.5 text-amber-500" />
-                  <span className="font-semibold truncate">NHAI FASTag Tolls</span>
+                  <span className="font-semibold truncate">Estimated tolls</span>
                 </div>
                 <p className="font-black text-slate-900 dark:text-white text-sm">
-                  {selectedVehicle === "bike" ? (
-                    <span className="text-emerald-600 dark:text-emerald-400 text-xs font-bold">
-                      ₹0 (Toll Exempt)
-                    </span>
-                  ) : (
-                    `₹${tollCost.toLocaleString("en-IN")}`
-                  )}
+                  ₹{tollCost.toLocaleString("en-IN")}
                 </p>
               </div>
             </div>
 
             <p className="text-[10px] text-slate-400 dark:text-slate-500 text-center italic">
-              Petrol ₹110/L &bull; Diesel ₹100/L &bull; Bikes 100% Toll Exempt
+              Estimates use the selected vehicle, fixed energy prices and route distance.
             </p>
           </div>
         )}
@@ -486,7 +485,7 @@ export default function RouteDetails({
               ))
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400 italic">
-                Turn-by-turn steps available along highway corridors.
+                Turn-by-turn directions are unavailable for this route.
               </p>
             )}
           </div>

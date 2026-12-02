@@ -1,7 +1,6 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import networkx as nx
-import pickle
 import os
 from typing import List, Tuple, Dict, Any, Optional
 import math
@@ -9,17 +8,16 @@ import json
 import urllib.request
 import urllib.error
 import joblib
-import numpy as np
 import pandas as pd
 
 # Base directories for robust path resolution regardless of CWD
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, ".."))
-CACHE_FILE = os.path.join(BASE_DIR, "road_network.pkl")
 
 # Public OSRM routing service — gives real road distance/duration/geometry
 # (close to Google Maps). Override with the OSRM_URL env var if self-hosting.
-OSRM_BASE = os.getenv("OSRM_URL", "https://router.project-osrm.org").rstrip("/")
+DEMO_OSRM = "https://router.project-osrm.org"
+OSRM_BASE = (os.getenv("OSRM_URL", "").strip() or DEMO_OSRM).rstrip("/")
 
 # Feature columns the ML model was trained on (must match the order used in training)
 ML_FEATURE_NAMES = ["distance_km", "road_type", "traffic_level", "time_of_day"]
@@ -29,7 +27,6 @@ CORS(app)  # Enable CORS for Next.js frontend
 
 # Global variables
 road_network: Optional[nx.Graph] = None
-city_locations = {}
 ml_model = None  # ML model for travel time prediction
 
 # Initialize city coordinates with REAL data (ALL 105 major Indian cities)
@@ -160,6 +157,10 @@ CITY_COORDS: Dict[str, Tuple[float, float]] = {
 
 # Case-insensitive lookup map for robust user input
 CITY_LOOKUP: Dict[str, str] = {k.lower(): k for k in CITY_COORDS.keys()}
+GPS_LOCATIONS = {
+    "your location", "my location", "current location", "your current location",
+    "my current location", "gps", "gps location", "gps current location",
+}
 
 
 def create_simplified_graph() -> nx.Graph:
@@ -395,34 +396,10 @@ def create_simplified_graph() -> nx.Graph:
 
 
 def load_graph():
-    """Load or create road network graph with robust caching."""
+    """Build the checked-in highway graph for this worker."""
     global road_network
 
-    need_recreate = True
-    if os.path.exists(CACHE_FILE):
-        try:
-            with open(CACHE_FILE, "rb") as f:
-                cached = pickle.load(f)
-            # Verify cached graph is valid and fully connected
-            if cached is not None and getattr(cached, "number_of_nodes", lambda: 0)() == len(CITY_COORDS):
-                if nx.is_connected(cached):
-                    road_network = cached
-                    need_recreate = False
-                    print(f"Loading cached road network ({road_network.number_of_nodes()} nodes, {road_network.number_of_edges()} edges)...")
-        except Exception as e:
-            print(f"Error reading cached road network: {e}")
-
-    if need_recreate:
-        print("Creating complete, connected road network graph...")
-        road_network = create_simplified_graph()
-        try:
-            with open(CACHE_FILE, "wb") as f:
-                pickle.dump(road_network, f)
-            print(f"Saved road network to {CACHE_FILE}")
-        except Exception as e:
-            print(f"Warning: Could not save road network cache: {e}")
-
-    print(f"Graph ready: {road_network.number_of_nodes()} nodes, {road_network.number_of_edges()} edges (connected: {nx.is_connected(road_network)})")
+    road_network = create_simplified_graph()
 
 
 def load_ml_model():
@@ -550,113 +527,194 @@ def format_duration(seconds: float) -> str:
     return f"{hours} hr {minutes} min"
 
 
-def format_maneuver_instruction(m_type: str, modifier: str, name: str) -> str:
+def format_maneuver_instruction(m_type: str, modifier: str, name: str, exit_number: Optional[int] = None) -> str:
     """Produce a human-readable driving instruction from OSRM maneuver data."""
-    name_str = f" on {name}" if name and name.strip() else ""
-    mod_str = f" {modifier}" if modifier and modifier not in ["straight", "none"] else ""
+    name_str = f" on {name}" if name else ""
+    direction = f" {modifier}" if modifier and modifier != "straight" else ""
 
     if m_type == "depart":
         return f"Depart{name_str}"
     if m_type == "arrive":
         return "Arrive at destination"
-    if m_type in ["turn", "fork", "end of road"]:
-        return f"Turn{mod_str}{name_str}"
+    if m_type in {"turn", "end of road"}:
+        if modifier == "uturn":
+            return f"Make a U-turn{name_str}"
+        return f"Turn{direction}{name_str}"
+    if m_type == "fork":
+        return f"Keep{direction}{name_str}"
     if m_type == "merge":
-        return f"Merge{mod_str}{name_str}"
-    if m_type in ["on ramp", "off ramp"]:
-        return f"Take ramp{mod_str}{name_str}"
-    if m_type == "roundabout":
-        return f"Enter roundabout and take exit{name_str}"
-    if m_type == "new name":
-        return f"Continue{name_str}"
-    return f"Continue{mod_str}{name_str}"
+        return f"Merge{direction}{name_str}"
+    if m_type == "on ramp":
+        return f"Take the ramp{direction}{name_str}"
+    if m_type == "off ramp":
+        return f"Take the exit{direction}{name_str}"
+    if m_type in {"roundabout", "rotary", "roundabout turn"}:
+        if exit_number:
+            return f"At the roundabout, take exit {exit_number}{name_str}"
+        return f"Enter the roundabout{name_str}"
+    if m_type in {"exit roundabout", "exit rotary"}:
+        return f"Exit the roundabout{name_str}"
+    return f"Continue{direction}{name_str}"
 
 
-_OSRM_CACHE: Dict[str, Dict[str, Any]] = {}
+def is_coordinate(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(type(component) in (int, float) and abs(component) <= limit
+                for component, limit in zip(value, (90, 180)))
+    )
 
 
 def get_osrm_route(coordinates: List[List[float]]) -> Optional[Dict[str, Any]]:
-    """Query OSRM for real road distance, duration, turn-by-turn steps, and geometry.
-
-    Args:
-        coordinates: ordered waypoints as [lat, lon] pairs.
-
-    Returns:
-        {"distance_km", "duration_s", "geometry": [[lat, lon], ...], "steps": [...]} on success,
-        or None if the routing service is unavailable / returns no route.
-    """
-    if not coordinates or len(coordinates) < 2:
+    """Return validated road geometry and maneuvers, or None if OSRM is unavailable."""
+    if len(coordinates) < 2:
         return None
 
-    # Check in-memory cache
-    cache_key = ";".join(f"{round(lat, 4)},{round(lon, 4)}" for lat, lon in coordinates)
-    if cache_key in _OSRM_CACHE:
-        return _OSRM_CACHE[cache_key]
-
+    waypoints = ";".join(f"{lon},{lat}" for lat, lon in coordinates)
+    url = (
+        f"{OSRM_BASE}/route/v1/driving/{waypoints}"
+        f"?overview=full&geometries=geojson&steps=true&generate_hints=false&waypoints=0;{len(coordinates) - 1}"
+    )
     try:
-        # OSRM expects "lon,lat" pairs separated by ";"
-        waypoints = ";".join(f"{lon},{lat}" for lat, lon in coordinates)
-        url = (
-            f"{OSRM_BASE}/route/v1/driving/{waypoints}"
-            "?overview=full&geometries=geojson&steps=true"
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "ai-navigation/1.0"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        req = urllib.request.Request(url, headers={"User-Agent": "NavIndia/1.0"})
+        with urllib.request.urlopen(req, timeout=4) as response:
+            data = json.load(response)
 
-        if data.get("code") == "Ok" and data.get("routes"):
-            route = data["routes"][0]
-            # GeoJSON is [lon, lat]; convert to [lat, lon] for Leaflet
-            geometry = [[lat, lon] for lon, lat in route["geometry"]["coordinates"]]
+        if data.get("code") != "Ok" or not data.get("routes"):
+            return None
 
-            steps: List[Dict[str, Any]] = []
-            for leg in route.get("legs", []):
-                for s in leg.get("steps", []):
-                    dist_km = round(s.get("distance", 0) / 1000.0, 2)
-                    m = s.get("maneuver", {})
-                    m_type = m.get("type", "continue")
-                    modifier = m.get("modifier", "")
-                    name = s.get("name", "")
-                    if dist_km < 0.1 and m_type not in ["depart", "arrive"]:
-                        continue
-                    instruction = format_maneuver_instruction(m_type, modifier, name)
-                    steps.append({
-                        "instruction": instruction,
-                        "distance_km": dist_km,
-                        "duration": format_duration(s.get("duration", 0)),
-                        "type": m_type,
-                        "modifier": modifier,
-                    })
+        route = data["routes"][0]
+        distance = float(route["distance"])
+        duration = float(route["duration"])
+        if not (math.isfinite(distance) and distance > 0 and math.isfinite(duration) and duration > 0):
+            return None
 
-            result = {
-                "distance_km": route["distance"] / 1000.0,
-                "duration_s": route["duration"],
-                "geometry": geometry,
-                "steps": steps,
-            }
-            _OSRM_CACHE[cache_key] = result
-            return result
-    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, TimeoutError) as e:
-        print(f"OSRM lookup notice ({e}); using graph and ML estimates")
+        geometry = [[lat, lon] for lon, lat in route["geometry"]["coordinates"]]
+        if len(geometry) < 2 or not all(is_coordinate(coord) for coord in geometry):
+            return None
 
-    return None
+        steps = []
+        for leg in route["legs"]:
+            for step in leg["steps"]:
+                maneuver = step["maneuver"]
+                m_type = maneuver["type"]
+                modifier = maneuver.get("modifier", "")
+                lon, lat = maneuver["location"]
+                distance_km = float(step["distance"]) / 1000.0
+                if not is_coordinate([lat, lon]) or not math.isfinite(distance_km) or distance_km < 0:
+                    return None
+                steps.append({
+                    "instruction": format_maneuver_instruction(
+                        m_type, modifier, step.get("name") or step.get("ref", ""), maneuver.get("exit")
+                    ),
+                    "distance_km": round(distance_km, 4),
+                    "duration": format_duration(float(step["duration"])),
+                    "type": m_type,
+                    "modifier": modifier,
+                    "location": [lat, lon],
+                })
+
+        if len(steps) < 2 or steps[0]["type"] != "depart" or steps[-1]["type"] != "arrive":
+            return None
+
+        return {"distance_km": distance / 1000.0, "duration_s": duration, "geometry": geometry, "steps": steps}
+    except (urllib.error.URLError, AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def get_path_coordinates(G: nx.Graph, path: List[str]) -> List[List[float]]:
     """Assemble [lat, lon] coordinates for all cities in a path."""
     coords: List[List[float]] = []
     for city in path:
-        if city in G.nodes:
-            node_data = G.nodes[city]
-            if 'lat' in node_data and 'lon' in node_data:
-                coords.append([node_data['lat'], node_data['lon']])
-                continue
-            if 'pos' in node_data:
-                coords.append([node_data['pos'][0], node_data['pos'][1]])
-                continue
-        if city in CITY_COORDS:
-            coords.append([CITY_COORDS[city][0], CITY_COORDS[city][1]])
+        node_data = G.nodes[city]
+        if "lat" in node_data and "lon" in node_data:
+            coords.append([node_data["lat"], node_data["lon"]])
+        elif "pos" in node_data:
+            coords.append(list(node_data["pos"]))
+        else:
+            coords.append(list(CITY_COORDS[city]))
     return coords
+
+
+def plan_path(G: nx.Graph, city_path: List[str], origin_coord=None, destination_coord=None, enrich=True):
+    path = city_path.copy()
+    coordinates = get_path_coordinates(G, path)
+    leg_distances = [G.edges[start, end]["length"] for start, end in zip(path, path[1:])]
+
+    if origin_coord is not None:
+        if origin_coord != coordinates[0]:
+            leg_distances.insert(0, haversine_distance(origin_coord, coordinates[0]))
+            path.insert(0, "Your Location")
+            coordinates.insert(0, origin_coord)
+        else:
+            path[0] = "Your Location"
+
+    if destination_coord is not None:
+        if destination_coord != coordinates[-1]:
+            leg_distances.append(haversine_distance(coordinates[-1], destination_coord))
+            path.append("Your Location")
+            coordinates.append(destination_coord)
+        else:
+            path[-1] = "Your Location"
+
+    osrm = None
+    if enrich:
+        # Route from the exact GPS endpoint without a detour through its nearest city center.
+        road_path = path.copy() if len(city_path) == 1 else city_path.copy()
+        road_coords = coordinates.copy() if len(city_path) == 1 else get_path_coordinates(G, city_path)
+        if origin_coord is not None:
+            road_path[0] = "Your Location"
+            road_coords[0] = origin_coord
+        if destination_coord is not None:
+            road_path[-1] = "Your Location"
+            road_coords[-1] = destination_coord
+        osrm = get_osrm_route(road_coords)
+
+    if osrm:
+        distance = float(osrm["distance_km"])
+        estimated_seconds = osrm["duration_s"] * 1.10
+        return {
+            "path": road_path,
+            "coordinates": road_coords,
+            "geometry": osrm["geometry"],
+            "geometry_is_approximate": False,
+            "steps": osrm["steps"],
+            "distance": round(distance, 2),
+            "time": format_duration(estimated_seconds),
+            "hours": round(estimated_seconds / 3600.0, 2),
+            "method": "real_road_network",
+            "osrm_time": format_duration(osrm["duration_s"]),
+        }
+
+    distance = sum(leg_distances)
+    steps = []
+    for index, city in enumerate(path):
+        label = "your location" if city == "Your Location" else city
+        if index == 0:
+            instruction, step_type = f"Depart from {label}", "depart"
+        elif index == len(path) - 1:
+            instruction, step_type = f"Arrive at {label}", "arrive"
+        else:
+            instruction, step_type = f"Continue through {label}", "continue"
+        steps.append({
+            "instruction": instruction,
+            "distance_km": round(leg_distances[index], 4) if index < len(leg_distances) else 0,
+            "location": coordinates[index],
+            "type": step_type,
+        })
+
+    travel_time = calculate_travel_time(distance)
+    return {
+        "path": path,
+        "coordinates": coordinates,
+        "geometry": coordinates,
+        "geometry_is_approximate": True,
+        "steps": steps,
+        "distance": round(distance, 2),
+        **travel_time,
+        "osrm_time": None,
+    }
 
 
 def find_alternate_routes(
@@ -665,208 +723,95 @@ def find_alternate_routes(
     target: str,
     main_path: Optional[List[str]] = None,
     k: int = 2,
+    origin_coord=None,
+    destination_coord=None,
 ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
-    """Find up to k alternate routes that are genuinely different from the primary route.
-
-    Returns:
-        tuple (alternates_list, alternates_detail_list)
-        where each detail contains path, distance, formatted time, hours, method,
-        waypoint coordinates, and road polyline geometry.
-    """
+    """Find up to k routes with distinct highway paths and route-specific maneuvers."""
+    if source == target or k <= 0:
+        return [], []
     try:
-        alternates: List[List[str]] = []
-        details: List[Dict[str, Any]] = []
-
-        for path in nx.shortest_simple_paths(G, source, target, weight='length'):
-            if main_path is not None and path == main_path:
+        paths = nx.shortest_simple_paths(G, source, target, weight="length")
+        details = []
+        for path in paths:
+            if path == main_path:
                 continue
-            if path in alternates:
-                continue
-
-            dist = float(nx.path_weight(G, path, weight='length'))
-            time_info = calculate_travel_time(dist)
-            alt_coords = get_path_coordinates(G, path)
-            osrm = get_osrm_route(alt_coords)
-            if osrm:
-                alt_dist = round(float(osrm["distance_km"]), 2)
-                alt_geometry = osrm["geometry"]
-                alt_osrm_time = format_duration(osrm["duration_s"])
-                alt_time = format_duration(osrm["duration_s"] * 1.10)
-                alt_hours = round((osrm["duration_s"] * 1.10) / 3600.0, 2)
-                alt_method = "real_road_network"
-            else:
-                alt_dist = round(dist, 2)
-                alt_geometry = alt_coords
-                alt_osrm_time = None
-                time_info = calculate_travel_time(alt_dist)
-                alt_time = time_info["time"]
-                alt_hours = time_info["hours"]
-                alt_method = time_info["method"]
-
-            alternates.append(path)
-            details.append({
-                "path": path,
-                "distance": alt_dist,
-                "time": alt_time,
-                "hours": alt_hours,
-                "method": alt_method,
-                "osrm_time": alt_osrm_time,
-                "coordinates": alt_coords,
-                "geometry": alt_geometry,
-            })
-
-            if len(alternates) >= k:
+            details.append(plan_path(G, path, origin_coord, destination_coord, enrich=OSRM_BASE != DEMO_OSRM))
+            if len(details) >= k:
                 break
-
-        return alternates, details
+        return [detail["path"] for detail in details], details
     except (nx.NetworkXNoPath, nx.NodeNotFound):
         return [], []
 
 
-@app.route('/predict', methods=['POST'])
+@app.route("/predict", methods=["POST"])
 def predict_route():
-    """Main endpoint for route prediction using Dijkstra pathfinding and Random Forest ML travel time."""
+    """Return a highway route and road-level guidance when available."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request: JSON body with 'source' and 'destination' is required"}), 400
+
+    source_in = data.get("source")
+    destination_in = data.get("destination")
+    if not isinstance(source_in, str) or not isinstance(destination_in, str) or not source_in.strip() or not destination_in.strip():
+        return jsonify({"error": "Source and destination must be non-empty strings"}), 400
+
+    if road_network is None:
+        return jsonify({"error": "Road network not initialized"}), 503
+
+    source_in = source_in.strip()
+    destination_in = destination_in.strip()
+    is_gps_origin = source_in.lower() in GPS_LOCATIONS
+    is_gps_destination = destination_in.lower() in GPS_LOCATIONS
+    if source_in.lower() == destination_in.lower() or (is_gps_origin and is_gps_destination):
+        return jsonify({"error": "Source and destination cannot be the same"}), 400
+
+    user_coord = data.get("user_coord")
+    if ("user_coord" in data or is_gps_origin or is_gps_destination) and not is_coordinate(user_coord):
+        return jsonify({"error": "A valid GPS location is required"}), 400
+
+    origin_coord = user_coord if is_gps_origin else None
+    destination_coord = user_coord if is_gps_destination else None
+    source = CITY_LOOKUP.get(source_in.lower())
+    destination = CITY_LOOKUP.get(destination_in.lower())
+    if user_coord is not None and (is_gps_origin or is_gps_destination):
+        nearest = min(CITY_COORDS, key=lambda city: haversine_distance(user_coord, CITY_COORDS[city]))
+        if is_gps_origin:
+            source = nearest
+        else:
+            destination = nearest
+
+    if source not in road_network:
+        return jsonify({"error": f"Source city '{source_in}' not found in network"}), 404
+    if destination not in road_network:
+        return jsonify({"error": f"Destination city '{destination_in}' not found in network"}), 404
+
+    source_point = origin_coord if origin_coord is not None else list(CITY_COORDS[source])
+    destination_point = destination_coord if destination_coord is not None else list(CITY_COORDS[destination])
+    if source_point == destination_point:
+        return jsonify({"error": "Source and destination cannot be the same"}), 400
+
     try:
-        data = request.get_json(silent=True)
-        if not data or not isinstance(data, dict):
-            return jsonify({"error": "Invalid request: JSON body with 'source' and 'destination' is required"}), 400
+        city_path = nx.shortest_path(road_network, source, destination, weight="length")
+    except nx.NetworkXNoPath:
+        return jsonify({"error": f"No route found between {source} and {destination}"}), 404
 
-        source_raw = data.get('source')
-        destination_raw = data.get('destination')
+    primary = plan_path(road_network, city_path, origin_coord, destination_coord)
+    alternate_routes, alternate_details = find_alternate_routes(
+        road_network, source, destination, city_path, 2, origin_coord, destination_coord
+    )
+    ml_prediction = calculate_travel_time(primary["distance"]) if primary["osrm_time"] else primary
 
-        if not isinstance(source_raw, str) or not isinstance(destination_raw, str):
-            return jsonify({"error": "Source and destination must be non-empty strings"}), 400
-
-        source_in = source_raw.strip()
-        destination_in = destination_raw.strip()
-
-        if not source_in or not destination_in:
-            return jsonify({"error": "Source and destination are required"}), 400
-
-        if road_network is None:
-            return jsonify({"error": "Road network not initialized"}), 503
-
-        # Case-insensitive lookup matching canonical city names or GPS current location
-        user_coord = data.get('user_coord')
-        is_gps_origin = any(kw in source_in.lower() for kw in ["location", "gps", "current"])
-        origin_coord = None
-
-        if (is_gps_origin or source_in.lower() == "your location") and user_coord and isinstance(user_coord, (list, tuple)) and len(user_coord) == 2:
-            origin_coord = [float(user_coord[0]), float(user_coord[1])]
-            # Find nearest city node in highway network
-            closest = "Delhi"
-            min_dist = float("inf")
-            for city_name, (c_lat, c_lon) in CITY_COORDS.items():
-                d = haversine_distance((origin_coord[0], origin_coord[1]), (c_lat, c_lon))
-                if d < min_dist:
-                    min_dist = d
-                    closest = city_name
-            source = closest
-        else:
-            source = CITY_LOOKUP.get(source_in.lower(), source_in)
-
-        # Handle destination when set to GPS current location or city
-        is_gps_dest = any(kw in destination_in.lower() for kw in ["location", "gps", "current"])
-        dest_coord = None
-        if (is_gps_dest or destination_in.lower() == "your location") and user_coord and isinstance(user_coord, (list, tuple)) and len(user_coord) == 2:
-            dest_coord = [float(user_coord[0]), float(user_coord[1])]
-            closest_dest = "Delhi"
-            min_dist_dest = float("inf")
-            for city_name, (c_lat, c_lon) in CITY_COORDS.items():
-                d = haversine_distance((dest_coord[0], dest_coord[1]), (c_lat, c_lon))
-                if d < min_dist_dest:
-                    min_dist_dest = d
-                    closest_dest = city_name
-            destination = closest_dest
-        else:
-            destination = CITY_LOOKUP.get(destination_in.lower(), destination_in)
-
-        # Check if cities exist in network
-        if source not in road_network.nodes:
-            return jsonify({"error": f"Source city '{source_in}' not found in network"}), 404
-
-        if destination not in road_network.nodes:
-            return jsonify({"error": f"Destination city '{destination_in}' not found in network"}), 404
-
-        if source == destination and not origin_coord and not dest_coord:
-            return jsonify({"error": "Source and destination cannot be the same"}), 400
-
-        # Find shortest path using Dijkstra's algorithm on real highway graph
-        try:
-            path = nx.shortest_path(road_network, source, destination, weight='length')
-            distance_km = float(nx.shortest_path_length(road_network, source, destination, weight='length'))
-        except nx.NetworkXNoPath:
-            return jsonify({"error": f"No route found between {source} and {destination}"}), 404
-
-        # Assemble waypoint coordinates [lat, lon]
-        coordinates = get_path_coordinates(road_network, path)
-        if origin_coord:
-            coordinates[0] = origin_coord
-            path[0] = "Your Location"
-        if dest_coord:
-            coordinates[-1] = dest_coord
-            path[-1] = "Your Location"
-        geometry = coordinates
-        osrm_time = None
-
-        # Check OSRM for real road polyline geometry and exact road distance/duration
-        osrm = get_osrm_route(coordinates)
-        if osrm:
-            geometry = osrm["geometry"]
-            distance_km = round(float(osrm["distance_km"]), 2)
-            osrm_time = format_duration(osrm["duration_s"])
-            # Match Google Maps real-world road duration with 10% toll plaza and traffic buffer
-            time_str = format_duration(osrm["duration_s"] * 1.10)
-            prediction_method = "real_road_network"
-        else:
-            # Fallback to calibrated highway ML model
-            ml_prediction = calculate_travel_time(distance_km)
-            time_str = ml_prediction["time"]
-            prediction_method = ml_prediction["method"]
-
-        # Compute ML travel time prediction from Random Forest model
-        ml_prediction = calculate_travel_time(distance_km)
-
-        # Find genuinely distinct alternative routes
-        alternate_routes, alternate_details = find_alternate_routes(
-            road_network, source, destination, main_path=path, k=2
-        )
-
-        # Assemble turn-by-turn steps
-        steps = []
-        if osrm and "steps" in osrm and osrm["steps"]:
-            steps = osrm["steps"]
-        else:
-            for i, city in enumerate(path):
-                if i == 0:
-                    steps.append({"instruction": f"Depart from {city}", "distance_km": 0.0, "type": "depart"})
-                elif i == len(path) - 1:
-                    steps.append({"instruction": f"Arrive at destination in {city}", "distance_km": round(distance_km, 2), "type": "arrive"})
-                else:
-                    steps.append({"instruction": f"Continue through {city}", "distance_km": 0.0, "type": "continue"})
-
-        response = {
-            "path": path,
-            "distance": round(distance_km, 2),
-            "time": time_str,
-            "coordinates": coordinates,
-            "geometry": geometry,
-            "steps": steps,
-            "alternate_routes": alternate_routes,
-            "alternate_route_details": alternate_details,
-            "prediction_method": prediction_method,
-            "predicted_hours": ml_prediction["hours"],
-            "ml_estimated_time": ml_prediction["time"],
-            "osrm_estimated_time": osrm_time,
-            "source": source,
-            "destination": destination,
-        }
-
-        return jsonify(response), 200
-
-    except Exception as e:
-        print(f"Error in predict_route: {str(e)}")
-        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+    return jsonify({
+        **primary,
+        "alternate_routes": alternate_routes,
+        "alternate_route_details": alternate_details,
+        "prediction_method": primary["method"],
+        "predicted_hours": primary["hours"],
+        "ml_estimated_time": ml_prediction["time"],
+        "osrm_estimated_time": primary["osrm_time"],
+        "source": source,
+        "destination": destination,
+    }), 200
 
 
 @app.route('/health', methods=['GET'])

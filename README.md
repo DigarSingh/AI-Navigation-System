@@ -1,12 +1,12 @@
 # AI Navigation System
 
-An intelligent route planning application built with **Next.js 14**, **Python Flask**, **NetworkX**, and **scikit-learn** that finds optimal routes across 105 Indian cities and 161 national highway connections using Dijkstra pathfinding and Random Forest machine learning travel time prediction.
+An intelligent route planning application built with **Next.js 16**, **Python Flask**, **NetworkX**, and **scikit-learn** that finds optimal routes across 105 Indian cities and 161 national highway connections using Dijkstra pathfinding and Random Forest machine learning travel time prediction.
 
-![Next.js](https://img.shields.io/badge/Next.js-14.2.3-black)
-![React](https://img.shields.io/badge/React-18-blue)
+![Next.js](https://img.shields.io/badge/Next.js-16.4.6-black)
+![React](https://img.shields.io/badge/React-19-blue)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5-blue)
 ![Python](https://img.shields.io/badge/Python-3.10%20--%203.12-blue)
-![Flask](https://img.shields.io/badge/Flask-3.0.0-green)
+![Flask](https://img.shields.io/badge/Flask-3.1.3-green)
 ![scikit-learn](https://img.shields.io/badge/scikit--learn-1.7.1-orange)
 ![NetworkX](https://img.shields.io/badge/NetworkX-3.2.1-red)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -16,12 +16,12 @@ An intelligent route planning application built with **Next.js 14**, **Python Fl
 ## User Interface
 
 ### 🛣️ Highway Route Planning & Corridor Overview
-Full route planning across 105 Indian cities and 161 National Highway corridors featuring NHAI FASTag toll plaza calculations, vehicle fuel/EV cost estimates, amenities, and alternative routes.
+Full route planning across 105 Indian cities and 161 highway connections, with alternative routes and estimates for tolls, fuel, and charging.
 
 ![NavIndia Route Planning UI](UI-img/navindia-route-planning.png)
 
 ### 🧭 Live Turn-by-Turn GPS Navigation Mode
-Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle heading orientation, real-time GPS speedometer, voice guidance, and mobile-friendly HUD.
+Live turn-by-turn guidance with GPS progress, vehicle heading, speed, and voice prompts. Use the map controls, mouse wheel, or touch gestures to zoom during navigation. Drag the map to pause vehicle follow and use Recenter to resume.
 
 ![NavIndia Live Turn-by-Turn Navigation UI](UI-img/navindia-live-turn-by-turn-navigation.png)
 
@@ -39,7 +39,7 @@ Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle headin
 8. [Environment Variables](#environment-variables)
 9. [API Documentation](#api-documentation)
 10. [Machine Learning Model & Evaluation](#machine-learning-model--evaluation)
-11. [Road Network & Caching](#road-network--caching)
+11. [Road Network](#road-network)
 12. [Testing Strategy](#testing-strategy)
 13. [Troubleshooting Guide](#troubleshooting-guide)
 14. [Current Limitations](#current-limitations)
@@ -51,11 +51,11 @@ Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle headin
 
 - **Optimal Shortest Path Calculation**: Uses Dijkstra's algorithm implemented in NetworkX over a verified 105-city, 161-highway road network graph weighted by real driving distances.
 - **Random Forest Travel Time Prediction**: Machine learning regression model estimating travel time based on distance, highway classification, traffic level, and time of day.
-- **Live Turn-by-Turn GPS Navigation**: Google Maps style road-level view (Zoom 17), dynamic vehicle orientation along the road, and real-time device GPS position tracking.
+- **Live Turn-by-Turn GPS Navigation**: Road-level map, adjustable zoom, automatic maneuver progression, and real-time device GPS position tracking.
 - **Real-Time GPS Speedometer**: Digital speed tracking in km/h directly from device GPS with Doppler and delta-distance fallbacks.
 - **Mobile-Friendly Bottom Drawer Layout**: Fully responsive mobile UI with collapsible route summary card, details drawer, and view toggle.
 - **Alternative Route Suggestions & Comparison**: Discovers genuinely distinct alternative paths, calculates their distances and travel times, and allows one-click switching directly on the map.
-- **NHAI Toll Plazas & Highway Amenities**: Interactive map markers for FASTag toll plazas, fuel stations, CNG gas pumps, and EV fast chargers with one-click toggles.
+- **NHAI Toll Plazas & Highway Amenities**: Estimated toll costs and illustrative fuel, CNG, and charging locations along the corridor.
 - **Interactive Leaflet Map**: Interactive OpenStreetMap visualization with start/via/destination markers, auto-fitting bounds, real road polyline geometry, and live map legend.
 - **Doorstep GPS Origin & Quick Select**: Real-time GPS location detection starting navigation directly from the user's exact coordinates.
 - **Transparent Fallback & Offline Resilience**: When external routing services (OSRM) are unavailable, the system transparently falls back to local road graph distances and local ML predictions.
@@ -67,7 +67,7 @@ Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle headin
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                        Frontend: Next.js 14 App Router                 │
+│                        Frontend: Next.js 16 App Router                 │
 │  ┌───────────────────────┐  ┌───────────────────┐  ┌────────────────┐  │
 │  │ NavigationForm (Input)│  │ MapView (Leaflet) │  │  RouteDetails  │  │
 │  └───────────────────────┘  └───────────────────┘  └────────────────┘  │
@@ -96,13 +96,13 @@ Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle headin
 
 | Layer | Technology | Version | Purpose |
 |---|---|---|---|
-| **Frontend Framework** | Next.js (App Router) | `14.2.3` | React Server Components & API routes |
-| **UI Library** | React | `^18.3.1` | Declarative user interface |
+| **Frontend Framework** | Next.js (App Router) | `16.4.6` | React Server Components & API routes |
+| **UI Library** | React | `^19.3.1` | Declarative user interface |
 | **Language** | TypeScript | `^5.0.0` | Strict static type checking |
 | **Styling** | Tailwind CSS | `^3.4.3` | Utility-first CSS styling |
 | **Mapping** | Leaflet.js | `^1.9.4` | OpenStreetMap visualization |
 | **Icons** | Lucide React | `^0.378.0` | Vector UI icons |
-| **Backend API** | Python Flask & Flask-CORS | `3.0.0` / `4.0.0` | REST API service |
+| **Backend API** | Python Flask & Flask-CORS | `3.1.3` / `6.0.5` | REST API service |
 | **Pathfinding** | NetworkX | `3.2.1` | Graph representation & Dijkstra |
 | **Machine Learning** | scikit-learn | `1.7.1` | Random Forest travel time regressor |
 | **Data Processing** | pandas & numpy | `3.1.0` / `2.5.4` | Data structures & numerical routines |
@@ -112,7 +112,7 @@ Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle headin
 
 ## Prerequisites
 
-- **Node.js**: `v18.17.0+` or `v20+` (verified on Node `v24.20.0`)
+- **Node.js**: `v20.9+` (production uses Node 24)
 - **npm**: `v9+` (verified on npm `11.19.0`)
 - **Python**: `3.10`, `3.11`, or `3.12` (verified on Python `3.12.15`)
 - **Git**: `2.30+`
@@ -124,21 +124,21 @@ Turn-by-turn guidance with Google Maps road-level zoom (Zoom 17), vehicle headin
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/DigarSingh/ai_nav.git
-cd ai_nav
+git clone https://github.com/DigarSingh/AI-Navigation-System.git
+cd AI-Navigation-System
 ```
 
 ### 2. Frontend Dependencies & Environment
 
 ```bash
 # Install Node dependencies
-npm install
+npm ci
 
 # Create local environment file from template
 cp .env.example .env.local
 ```
 
-### 3. Python Virtual Environment & Dependencies
+### 3. Optional Flask Backend
 
 #### Windows (PowerShell):
 
@@ -174,7 +174,7 @@ pip install -r requirements.txt pytest
 
 ## Running the Application
 
-### Option A: Run Both Services Concurrently
+Run `npm run dev` for the standalone Next.js app. To use the optional Flask backend and its travel-time model, run both services as shown below.
 
 #### Terminal 1 — Start the Python Flask Server:
 
@@ -198,17 +198,14 @@ Open your browser and navigate to **`http://localhost:3000`**.
 
 ## Environment Variables
 
-Copy `.env.example` to `.env.local` in the project root:
+Copy `.env.example` to `.env.local` for Next.js overrides.
 
-```env
-# Frontend (Next.js) -> Flask Backend URL
-FLASK_API_URL=http://localhost:5000
-
-# Backend (Flask) Optional Overrides
-# OSRM_URL=https://router.project-osrm.org
-# MODEL_PATH=travel_time_model.pkl
-# FLASK_DEBUG=false
-```
+| Variable | Where it is read | Purpose |
+|---|---|---|
+| `FLASK_API_URL` | Next.js | Optional Flask service base URL. Development tries the local Flask service by default. |
+| `OSRM_URL` | Next.js and Flask | Driving router base URL. Set it in each service environment when running both. |
+| `MODEL_PATH` | Flask | Optional local path for a joblib model file. |
+| `FLASK_DEBUG` | Flask | Enables Flask debugging for local development. |
 
 ---
 
@@ -237,6 +234,7 @@ FLASK_API_URL=http://localhost:5000
   "path": ["Delhi", "Jaipur", "Udaipur", "Ahmedabad", "Mumbai"],
   "distance": 1454.0,
   "time": "36 hr 25 min",
+  "geometry_is_approximate": false,
   "prediction_method": "ml_random_forest",
   "predicted_hours": 36.42,
   "ml_estimated_time": "36 hr 25 min",
@@ -276,11 +274,15 @@ FLASK_API_URL=http://localhost:5000
 }
 ```
 
+GPS routes use the source or destination name "Your Location" and a coordinate pair in latitude, longitude order. Send the pair as `userCoord` to Next.js or `user_coord` to Flask.
+
+Each route includes its own steps with maneuver locations in latitude, longitude order. When `geometry_is_approximate` is true, the polyline connects city and GPS waypoints, and the steps describe those waypoints. Live turn-by-turn navigation uses road geometry from OSRM.
+
 #### Error Responses:
 
 - `400 Bad Request`: Missing body, empty city names, non-string types, or identical origin and destination (`{"error": "Source and destination cannot be the same"}`).
 - `404 Not Found`: Unknown city (`{"error": "Source city 'Gotham' not found in network"}`) or unreachable destination.
-- `503 Service Unavailable`: Flask server unreachable from Next.js gateway.
+- `503 Service Unavailable`: The direct Flask API has no loaded road graph. The Next.js API uses its built-in router when Flask is unavailable.
 
 ---
 
@@ -336,12 +338,12 @@ The trained Random Forest model was evaluated on the held-out test split and com
 
 ---
 
-## Road Network & Caching
+## Road Network
 
 - **Nodes**: 105 major Indian metropolitan areas, state capitals, and strategic transit cities.
 - **Edges**: 161 verified real-world highway connections with road distances in kilometers.
 - **Graph Topology**: Single fully connected component (`nx.is_connected(G) == True`), ensuring every city can be routed to every other city.
-- **Caching**: Graph is cached to `python-backend/road_network.pkl` on initial load. Integrity checks automatically regenerate the graph if corrupted.
+- **Initialization**: Each server worker builds the graph from checked-in city coordinates and highway distances.
 - **Large Download Safeguard**: Predefined highway network prevents downloading multi-gigabyte OpenStreetMap graphs at runtime.
 
 ---
@@ -350,7 +352,7 @@ The trained Random Forest model was evaluated on the held-out test split and com
 
 ### 1. Backend Automated Tests (pytest)
 
-Run the complete 21-test test suite:
+Run the backend test suite:
 
 ```bash
 cd python-backend
@@ -395,40 +397,33 @@ npm run build
 |---|---|---|
 | `No Python at '"C:\Users\...\anaconda3\python.exe'` | Stale virtual environment paths | Create a fresh Python 3.12 venv: `python -m venv venv` and install requirements. |
 | `AttributeError: module 'app' has no attribute 'road_network'` | Importing `app` from root loads `app/` folder instead of `app.py` | Run commands from `python-backend/` or specify module path in `sys.path`. |
-| `ESLint interactive prompt on next lint` | Missing `.eslintrc.json` | An `.eslintrc.json` with `{"extends": "next/core-web-vitals"}` is now provided. |
 | `Leaflet map window is not defined` | Leaflet accessed during SSR | MapView uses dynamic imports (`import('leaflet')`) inside `useEffect`. |
-| `Python routing service unreachable` | Flask server not started | Start Flask: `cd python-backend && python app.py`. |
+| Flask estimates unavailable | Flask server stopped or `FLASK_API_URL` is unavailable | The Next.js API still computes routes. Start Flask to enable optional model support. |
 
 ---
 
 ## Current Limitations
 
 1. **Static Graph Edges**: Highway connections represent major arterial routes. Intermediate unlisted villages and local bypasses route through the nearest transit node.
-2. **Offline vs Live Road Polylines**: When internet connectivity is available, the public OSRM service provides highway curves for the map polyline. In offline mode, the map falls back to direct city-to-city segments while preserving exact Dijkstra shortest distances.
+2. **Road geometry** depends on OSRM. When road directions are unavailable, the app draws segments between waypoints and uses the highway graph to estimate distance and travel time.
 
 ---
 
 ## Production Deployment
 
-### Frontend (Vercel)
+### Next.js on Vercel
 
-1. Push to GitHub.
-2. Import project in Vercel.
-3. Configure Environment Variable: `FLASK_API_URL` pointing to your deployed backend URL.
-4. Deploy!
+The `ai-navigation-system` Vercel project builds the `main` branch with Node.js 24. Run `npm ci`, `npm run lint`, `npm run typecheck`, and `npm run build` before releasing. Vercel provides the HTTPS origin required for browser GPS.
 
-### Backend (Docker / Render / Railway)
+The Next.js API uses OSRM for road geometry and maneuvers. Set `OSRM_URL` to a routing service provisioned for your traffic. The default public OSRM endpoint is a shared demo for reasonable non-commercial use. If OSRM is unavailable, the app returns an approximate highway route with a preview and marks it as approximate.
 
-Create a `Dockerfile` in `python-backend`:
+### Optional Flask service
 
-```dockerfile
-FROM python:3.12-slim
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn
-COPY . .
-EXPOSE 5000
-CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5000", "app:app"]
+For ML-based travel-time estimates, run Flask on a separate Python service and set the Vercel production `FLASK_API_URL` to its reachable HTTPS address. Set `OSRM_URL` on the Flask service too. A production WSGI command from `python-backend` on Linux is:
+
+```bash
+python -m pip install -r requirements.txt gunicorn
+gunicorn --bind "0.0.0.0:${PORT:-5000}" --workers 2 app:app
 ```
 
 ---

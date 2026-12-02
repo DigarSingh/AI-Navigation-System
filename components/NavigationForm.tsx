@@ -7,7 +7,10 @@ import { ALL_CITIES } from "@/lib/cities";
 interface NavigationFormProps {
   onSubmit: (source: string, destination: string) => void;
   loading: boolean;
+  initialSource?: string;
+  initialDestination?: string;
   externalSource?: string;
+  gpsSelectionVersion?: number;
   externalGpsNotice?: string | null;
   locating?: boolean;
   onLocateMe?: () => void;
@@ -16,27 +19,29 @@ interface NavigationFormProps {
 export default function NavigationForm({
   onSubmit,
   loading,
+  initialSource,
+  initialDestination,
   externalSource,
+  gpsSelectionVersion = 0,
   externalGpsNotice,
   locating = false,
   onLocateMe,
 }: NavigationFormProps) {
-  const [source, setSource] = useState("");
-  const [destination, setDestination] = useState("");
+  const [source, setSource] = useState(initialSource ?? externalSource ?? "");
+  const [destination, setDestination] = useState(initialDestination ?? "");
   const [activeField, setActiveField] = useState<"source" | "destination" | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [appliedGpsSelection, setAppliedGpsSelection] = useState(gpsSelectionVersion);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sourceInputRef = useRef<HTMLInputElement | null>(null);
   const destinationInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Sync externalSource when user clicks GPS locate
-  useEffect(() => {
-    if (externalSource) {
-      setSource(externalSource);
-      setValidationError(null);
-    }
-  }, [externalSource]);
+  if (externalSource && appliedGpsSelection !== gpsSelectionVersion) {
+    setAppliedGpsSelection(gpsSelectionVersion);
+    setSource(externalSource);
+    setValidationError(null);
+    setActiveField(null);
+  }
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -86,7 +91,7 @@ export default function NavigationForm({
       // Auto-advance focus to destination if destination is still empty
       if (!destination.trim()) {
         setActiveField("destination");
-        setTimeout(() => destinationInputRef.current?.focus(), 50);
+        destinationInputRef.current?.focus();
       } else {
         setActiveField(null);
       }
@@ -123,10 +128,25 @@ export default function NavigationForm({
     source.trim() &&
     destination.trim() &&
     source.trim().toLowerCase() === destination.trim().toLowerCase();
+  const sourceCities = getFilteredCities(source);
+  const destinationCities = getFilteredCities(destination);
 
   return (
     <div
       ref={containerRef}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+          setActiveField(null);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && activeField) {
+          event.preventDefault();
+          const input = activeField === "source" ? sourceInputRef : destinationInputRef;
+          input.current?.focus();
+          setActiveField(null);
+        }
+      }}
       className="glass-card rounded-2xl p-3.5 sm:p-5 m-2.5 sm:m-3 border border-white/60 dark:border-white/10 shadow-xl transition-all"
     >
       <form onSubmit={handleSubmit} className="space-y-3">
@@ -160,9 +180,11 @@ export default function NavigationForm({
                 value={source}
                 onChange={(e) => {
                   setSource(e.target.value);
+                  setActiveField("source");
                   if (validationError) setValidationError(null);
                 }}
                 onFocus={() => setActiveField("source")}
+                aria-label="Origin"
                 placeholder="Origin city or GPS location..."
                 autoComplete="off"
                 autoCorrect="off"
@@ -179,7 +201,9 @@ export default function NavigationForm({
                     onClick={() => {
                       setSource("");
                       sourceInputRef.current?.focus();
+                      setActiveField("source");
                     }}
+                    disabled={loading}
                     className="p-2 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition touch-manipulation min-w-[36px] min-h-[36px] flex items-center justify-center"
                     title="Clear origin"
                   >
@@ -211,7 +235,7 @@ export default function NavigationForm({
 
             {/* Source Autocomplete Dropdown */}
             {activeField === "source" && (
-              <div className="absolute top-full left-0 right-0 mt-1.5 z-50 glass-panel rounded-2xl shadow-2xl border border-white/70 dark:border-white/10 overflow-hidden max-h-56 overflow-y-auto no-scrollbar animate-in fade-in slide-in-from-top-2 duration-150">
+              <div className="relative mt-1.5 glass-panel rounded-2xl shadow-2xl border border-white/70 dark:border-white/10 max-h-40 overflow-y-auto no-scrollbar animate-in fade-in duration-150">
                 <div className="p-2 border-b border-slate-200/60 dark:border-slate-700/60 text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center justify-between">
                   <span>{source.trim() ? "Matching Cities" : "Popular Origins"}</span>
                   <span className="text-[9px] text-slate-400 font-normal">105 Cities Network</span>
@@ -219,11 +243,11 @@ export default function NavigationForm({
                 {onLocateMe && (
                   <button
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
+                    onClick={() => {
                       onLocateMe();
                       setActiveField(null);
                     }}
+                    disabled={loading || locating}
                     className="w-full text-left px-3.5 py-2.5 hover:bg-blue-50/80 dark:hover:bg-slate-800/80 flex items-center gap-2.5 text-xs font-bold text-blue-600 dark:text-blue-400 border-b border-slate-200/40 dark:border-slate-800/50 min-h-[44px]"
                   >
                     <LocateFixed className="w-4 h-4 flex-shrink-0" />
@@ -235,14 +259,15 @@ export default function NavigationForm({
                     </div>
                   </button>
                 )}
-                {getFilteredCities(source).map((city) => (
+                {sourceCities.length === 0 && (
+                  <p className="px-3.5 py-2.5 text-xs text-slate-500 dark:text-slate-400">No matching cities</p>
+                )}
+                {sourceCities.map((city) => (
                   <button
                     key={city}
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      selectCity(city, "source");
-                    }}
+                    onClick={() => selectCity(city, "source")}
+                    disabled={loading}
                     className="w-full text-left px-3.5 py-2.5 hover:bg-slate-100/80 dark:hover:bg-slate-800/80 flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-200 transition min-h-[44px]"
                   >
                     <div className="flex items-center gap-2">
@@ -286,9 +311,11 @@ export default function NavigationForm({
                 value={destination}
                 onChange={(e) => {
                   setDestination(e.target.value);
+                  setActiveField("destination");
                   if (validationError) setValidationError(null);
                 }}
                 onFocus={() => setActiveField("destination")}
+                aria-label="Destination"
                 placeholder="Destination city..."
                 autoComplete="off"
                 autoCorrect="off"
@@ -304,7 +331,9 @@ export default function NavigationForm({
                   onClick={() => {
                     setDestination("");
                     destinationInputRef.current?.focus();
+                    setActiveField("destination");
                   }}
+                  disabled={loading}
                   className="absolute right-2 p-2 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition touch-manipulation min-w-[36px] min-h-[36px] flex items-center justify-center"
                   title="Clear destination"
                 >
@@ -315,19 +344,20 @@ export default function NavigationForm({
 
             {/* Destination Autocomplete Dropdown */}
             {activeField === "destination" && (
-              <div className="absolute top-full left-0 right-0 mt-1.5 z-50 glass-panel rounded-2xl shadow-2xl border border-white/70 dark:border-white/10 overflow-hidden max-h-56 overflow-y-auto no-scrollbar animate-in fade-in slide-in-from-top-2 duration-150">
+              <div className="relative mt-1.5 glass-panel rounded-2xl shadow-2xl border border-white/70 dark:border-white/10 max-h-40 overflow-y-auto no-scrollbar animate-in fade-in duration-150">
                 <div className="p-2 border-b border-slate-200/60 dark:border-slate-700/60 text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center justify-between">
                   <span>{destination.trim() ? "Matching Destinations" : "Popular Destinations"}</span>
                   <span className="text-[9px] text-slate-400 font-normal">105 Cities Network</span>
                 </div>
-                {getFilteredCities(destination).map((city) => (
+                {destinationCities.length === 0 && (
+                  <p className="px-3.5 py-2.5 text-xs text-slate-500 dark:text-slate-400">No matching cities</p>
+                )}
+                {destinationCities.map((city) => (
                   <button
                     key={city}
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      selectCity(city, "destination");
-                    }}
+                    onClick={() => selectCity(city, "destination")}
+                    disabled={loading}
                     className="w-full text-left px-3.5 py-2.5 hover:bg-slate-100/80 dark:hover:bg-slate-800/80 flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-200 transition min-h-[44px]"
                   >
                     <div className="flex items-center gap-2">
@@ -346,7 +376,7 @@ export default function NavigationForm({
 
         {/* GPS status pill notice if active */}
         {externalGpsNotice && (
-          <div className="px-3 py-1.5 rounded-xl glass-card text-xs text-blue-700 dark:text-blue-300 flex items-center gap-1.5 border border-blue-200/80 dark:border-blue-900/60 shadow-xs">
+          <div role="status" className="px-3 py-1.5 rounded-xl glass-card text-xs text-blue-700 dark:text-blue-300 flex items-center gap-1.5 border border-blue-200/80 dark:border-blue-900/60 shadow-xs">
             <LocateFixed className="w-3.5 h-3.5 flex-shrink-0" />
             <span className="truncate font-semibold">{externalGpsNotice}</span>
           </div>
@@ -354,7 +384,7 @@ export default function NavigationForm({
 
         {/* Inline Validation Notice */}
         {(validationError || isSameCity) && (
-          <div className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/40 text-amber-800 dark:text-amber-300 text-xs font-medium flex items-center gap-2 animate-in fade-in duration-200">
+          <div role="alert" className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/40 text-amber-800 dark:text-amber-300 text-xs font-medium flex items-center gap-2 animate-in fade-in duration-200">
             <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-600 dark:text-amber-400" />
             <span>
               {validationError || "Starting city and destination cannot be identical. Please pick a different destination."}

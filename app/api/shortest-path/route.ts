@@ -1,100 +1,92 @@
 import { NextRequest, NextResponse } from "next/server";
-import { computeDijkstraRoute } from "@/lib/dijkstra";
+import { isCoordinate, isGpsLocation } from "@/lib/cities";
+import { computeDijkstraRoute, RouteInputError } from "@/lib/dijkstra";
 
-export interface RouteRequest {
-  source: string;
-  destination: string;
-  userCoord?: [number, number];
+function isRoutePlan(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+
+  const route = data as Record<string, unknown>;
+  return typeof route.distance === "number" && Number.isFinite(route.distance) &&
+    route.distance >= 0 && typeof route.time === "string" &&
+    Array.isArray(route.path) && route.path.length >= 2 &&
+    route.path.every((city) => typeof city === "string") &&
+    Array.isArray(route.coordinates) && route.coordinates.length === route.path.length &&
+    route.coordinates.every(isCoordinate) &&
+    Array.isArray(route.geometry) && route.geometry.length >= 2 &&
+    route.geometry.every(isCoordinate) && typeof route.geometry_is_approximate === "boolean" &&
+    Array.isArray(route.steps) && route.steps.length >= 2 && route.steps.every((step: unknown) => {
+      if (!step || typeof step !== "object") return false;
+      const maneuver = step as Record<string, unknown>;
+      return typeof maneuver.instruction === "string" && typeof maneuver.type === "string" &&
+        typeof maneuver.distance_km === "number" && Number.isFinite(maneuver.distance_km) &&
+        maneuver.distance_km >= 0 && isCoordinate(maneuver.location);
+    });
+}
+
+function isRoutePayload(data: unknown): boolean {
+  if (!isRoutePlan(data)) return false;
+
+  const route = data as Record<string, unknown>;
+  return Array.isArray(route.alternate_route_details) && route.alternate_route_details.every(isRoutePlan);
 }
 
 export async function POST(request: NextRequest) {
+  let body: unknown;
   try {
-    let body: RouteRequest;
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "Invalid request body: object required" }, { status: 400 });
+  }
+
+  const { source, destination, userCoord } = body as Record<string, unknown>;
+  if (typeof source !== "string" || typeof destination !== "string" || !source.trim() || !destination.trim()) {
+    return NextResponse.json({ error: "Source and destination must be non-empty strings" }, { status: 400 });
+  }
+
+  const originIsGps = isGpsLocation(source);
+  const destinationIsGps = isGpsLocation(destination);
+  if (source.trim().toLowerCase() === destination.trim().toLowerCase() || (originIsGps && destinationIsGps)) {
+    return NextResponse.json({ error: "Source and destination cannot be the same" }, { status: 400 });
+  }
+
+  if ((userCoord !== undefined || originIsGps || destinationIsGps) && !isCoordinate(userCoord)) {
+    return NextResponse.json({ error: "A valid GPS location is required" }, { status: 400 });
+  }
+  const coordinate = isCoordinate(userCoord) ? userCoord : undefined;
+
+  const flaskUrl = process.env.FLASK_API_URL?.trim() ||
+    (process.env.NODE_ENV === "development" ? "http://127.0.0.1:5000" : undefined);
+
+  if (flaskUrl) {
     try {
-      body = await request.json();
-    } catch {
-      return NextResponse.json(
-        { error: "Invalid JSON body: object with 'source' and 'destination' is required" },
-        { status: 400 }
-      );
-    }
-
-    if (!body || typeof body !== "object") {
-      return NextResponse.json(
-        { error: "Invalid request body: object required" },
-        { status: 400 }
-      );
-    }
-
-    const { source, destination, userCoord } = body;
-
-    if (typeof source !== "string" || typeof destination !== "string") {
-      return NextResponse.json(
-        { error: "Source and destination must be non-empty strings" },
-        { status: 400 }
-      );
-    }
-
-    const trimmedSource = source.trim();
-    const trimmedDestination = destination.trim();
-
-    if (!trimmedSource || !trimmedDestination) {
-      return NextResponse.json(
-        { error: "Source and destination are required" },
-        { status: 400 }
-      );
-    }
-
-    if (trimmedSource.toLowerCase() === trimmedDestination.toLowerCase()) {
-      return NextResponse.json(
-        { error: "Source and destination cannot be the same" },
-        { status: 400 }
-      );
-    }
-
-    // 1. Try Python Flask backend first if available
-    const flaskUrl = process.env.FLASK_API_URL || "http://127.0.0.1:5000";
-
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-      const flaskRes = await fetch(`${flaskUrl}/predict`, {
+      const response = await fetch(`${flaskUrl.replace(/\/+$/, "")}/predict`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          source: trimmedSource,
-          destination: trimmedDestination,
-          user_coord: userCoord,
-        }),
-        signal: controller.signal,
+        body: JSON.stringify({ source: source.trim(), destination: destination.trim(), user_coord: coordinate }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
       });
-      clearTimeout(timeoutId);
-
-      if (flaskRes.ok) {
-        const data = await flaskRes.json();
-        return NextResponse.json(data, { status: 200 });
+      if (response.ok) {
+        const data: unknown = await response.json();
+        if (isRoutePayload(data)) return NextResponse.json(data);
       }
     } catch {
-      // Python backend unreachable / timed out -> fallback seamlessly to built-in Next.js Dijkstra engine
+      // Continue with the built-in router if Flask is unavailable.
     }
+  }
 
-    // 2. High-Performance Zero-Downtime Fallback
-    // Directly computes the exact Dijkstra shortest highway route with OSRM curves and turn-by-turn guidance
-    try {
-      const fallbackRoute = await computeDijkstraRoute(trimmedSource, trimmedDestination, userCoord);
-      return NextResponse.json(fallbackRoute, { status: 200 });
-    } catch (routeError: any) {
-      return NextResponse.json(
-        { error: routeError?.message || "Failed to find highway route" },
-        { status: 404 }
-      );
-    }
+  try {
+    const route = await computeDijkstraRoute(source, destination, coordinate);
+    return NextResponse.json(route);
   } catch (error) {
-    console.error("API Error in /api/shortest-path:", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    if (error instanceof RouteInputError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    console.error("Route computation failed", error);
+    return NextResponse.json({ error: "Unable to compute a route" }, { status: 500 });
   }
 }

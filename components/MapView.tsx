@@ -1,8 +1,9 @@
 "use client";
 
 import "leaflet/dist/leaflet.css";
-import { useEffect, useRef, useState } from "react";
-import { RouteData } from "@/app/page";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Map as LeafletMap, Marker, Polyline } from "leaflet";
+import type { RouteData } from "@/app/page";
 import {
   Loader2,
   LocateFixed,
@@ -12,9 +13,11 @@ import {
   Mountain,
   ChevronDown,
   ChevronUp,
+  Minus,
+  Plus,
 } from "lucide-react";
-import { getRouteTollPlazas, TollPlaza } from "@/lib/tolls";
-import { getRouteAmenities, HighwayAmenity } from "@/lib/amenities";
+import { getRouteTollPlazas } from "@/lib/tolls";
+import { getRouteAmenities } from "@/lib/amenities";
 
 interface MapViewProps {
   routeData: RouteData | null;
@@ -30,36 +33,39 @@ interface MapViewProps {
   onUserFollowChange?: (following: boolean) => void;
 }
 
-type MapType = "streets" | "satellite" | "terrain";
+const tileLayers = {
+  streets: {
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  },
+  satellite: {
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    attribution: "Tiles &copy; Esri, Maxar, Earthstar Geographics, CNES/Airbus DS",
+  },
+  terrain: {
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+    attribution: "Tiles &copy; Esri &mdash; Sources: USGS, Esri",
+  },
+};
 
-/**
- * Fetch real driving road geometry via OSRM routing service
- */
-async function fetchRoadGeometry(
-  coords: [number, number][]
-): Promise<[number, number][]> {
-  if (!coords || coords.length < 2) return coords;
+type MapType = keyof typeof tileLayers;
+type Leaflet = typeof import("leaflet");
 
-  try {
-    const waypoints = coords.map((c) => `${c[1]},${c[0]}`).join(";");
-    const url = `https://router.project-osrm.org/route/v1/driving/${waypoints}?overview=full&geometries=geojson`;
+const minZoom = 0;
+const maxZoom = 19;
+const navigationZoom = 17;
 
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`OSRM responded ${res.status}`);
-
-    const data = await res.json();
-    const geometry = data?.routes?.[0]?.geometry?.coordinates as
-      | [number, number][]
-      | undefined;
-
-    if (data?.code === "Ok" && geometry && geometry.length > 0) {
-      return geometry.map(([lon, lat]) => [lat, lon] as [number, number]);
-    }
-  } catch (err) {
-    console.warn("Road routing unavailable, using straight line:", err);
+function routePopup(title: string, ...details: string[]) {
+  const popup = document.createElement("div");
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  popup.append(heading);
+  for (const detail of details) {
+    const row = document.createElement("div");
+    row.textContent = detail;
+    popup.append(row);
   }
-
-  return coords;
+  return popup;
 }
 
 export default function MapView({
@@ -76,195 +82,90 @@ export default function MapView({
   onUserFollowChange,
 }: MapViewProps) {
   const mapRef = useRef<HTMLDivElement | null>(null);
-  const mapInstanceRef = useRef<any>(null);
-  const currentTileLayerRef = useRef<any>(null);
-  const markersRef = useRef<any[]>([]);
-  const tollMarkersRef = useRef<any[]>([]);
-  const amenityMarkersRef = useRef<any[]>([]);
-  const polylineRef = useRef<any>(null);
-  const userMarkerRef = useRef<any[]>([]);
-  const navCarMarkerRef = useRef<any>(null);
-  const prevNavigatingRef = useRef<boolean>(false);
-  const isNavigatingRef = useRef<boolean>(isNavigating);
-  const onUserFollowChangeRef = useRef<((following: boolean) => void) | undefined>(onUserFollowChange);
-
-  useEffect(() => {
-    isNavigatingRef.current = isNavigating;
-  }, [isNavigating]);
-
-  useEffect(() => {
-    onUserFollowChangeRef.current = onUserFollowChange;
-  }, [onUserFollowChange]);
-
-  // Cached points of interest along active route
-  const tollsDataRef = useRef<TollPlaza[]>([]);
-  const amenitiesDataRef = useRef<HighwayAmenity[]>([]);
-
-  // Map Type Selection State (Default / Satellite / Terrain)
+  const [leaflet, setLeaflet] = useState<{ L: Leaflet; map: LeafletMap } | null>(null);
+  const [zoom, setZoom] = useState(5);
   const [mapType, setMapType] = useState<MapType>("streets");
-  const [showMapTypeMenu, setShowMapTypeMenu] = useState<boolean>(false);
-
-  // Amenity and Toll Visibility Toggles
+  const [showMapTypeMenu, setShowMapTypeMenu] = useState(false);
   const [showTolls, setShowTolls] = useState(true);
   const [showFuel, setShowFuel] = useState(true);
   const [showCng, setShowCng] = useState(true);
   const [showEv, setShowEv] = useState(true);
   const [isLegendCollapsed, setIsLegendCollapsed] = useState(false);
 
-  // Auto-collapse legend on small mobile screens to keep map clean and visible
+  const zoomingRef = useRef(false);
+  const polylineRef = useRef<Polyline | null>(null);
+  const userMarkerRef = useRef<Marker | null>(null);
+  const navCarMarkerRef = useRef<Marker | null>(null);
+  const previousHeadingRef = useRef(0);
+
+  const roadPath =
+    routeData?.geometry && routeData.geometry.length >= 2
+      ? routeData.geometry
+      : routeData?.coordinates;
+  const distance = routeData?.distance ?? 0;
+  const routeIsApproximate = routeData?.geometry_is_approximate ?? false;
+  const routeColor = mapType === "satellite" ? "#38bdf8" : theme === "dark" ? "#60a5fa" : "#2563eb";
+  const overlayData = useMemo(() => ({
+    tolls: roadPath ? getRouteTollPlazas(roadPath, distance) : [],
+    amenities: roadPath ? getRouteAmenities(roadPath, distance) : [],
+  }), [roadPath, distance]);
+
   useEffect(() => {
-    if (typeof window !== "undefined" && window.innerWidth < 640) {
-      setIsLegendCollapsed(true);
-    }
-  }, []);
-
-  // Toggle All Amenities / Tolls on route
-  const toggleAllAmenities = () => {
-    const anyActive = showTolls || showFuel || showCng || showEv;
-    setShowTolls(!anyActive);
-    setShowFuel(!anyActive);
-    setShowCng(!anyActive);
-    setShowEv(!anyActive);
-  };
-
-  // Initialize Leaflet map
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-
-    let isMounted = true;
+    const container = mapRef.current;
+    if (!container) return;
+    let disposed = false;
+    let map: LeafletMap | undefined;
+    let resizeObserver: ResizeObserver | undefined;
 
     import("leaflet").then((L) => {
-      if (!isMounted) return;
+      if (disposed) return;
+      const instance = L.map(container, { zoomControl: false, minZoom, maxZoom })
+        .setView([22.5, 79.5], 5);
+      map = instance;
 
-      delete (L.Icon.Default.prototype as any)._getIconUrl;
-      L.Icon.Default.mergeOptions({
-        iconRetinaUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon-2x.png",
-        iconUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon.png",
-        shadowUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png",
+      instance.on("zoomstart", () => {
+        zoomingRef.current = true;
+      });
+      instance.on("zoomend", () => {
+        zoomingRef.current = false;
+        setZoom(instance.getZoom());
       });
 
-      if (!mapInstanceRef.current && mapRef.current) {
-        const map = L.map(mapRef.current).setView([22.5, 79.5], 5);
-
-        const defaultTiles = L.tileLayer(
-          "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-          {
-            attribution:
-              '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-            maxZoom: 19,
-          }
-        ).addTo(map);
-
-        map.on("dragstart", () => {
-          if (isNavigatingRef.current) {
-            onUserFollowChangeRef.current?.(false);
-          }
-        });
-
-        currentTileLayerRef.current = defaultTiles;
-        mapInstanceRef.current = map;
-
-        setTimeout(() => map.invalidateSize(), 150);
-      }
+      resizeObserver = new ResizeObserver(() => instance.invalidateSize());
+      resizeObserver.observe(container);
+      setIsLegendCollapsed(window.matchMedia("(max-width: 639px)").matches);
+      setLeaflet({ L, map: instance });
     });
 
     return () => {
-      isMounted = false;
-      if (mapInstanceRef.current) {
-        mapInstanceRef.current.remove();
-        mapInstanceRef.current = null;
-      }
+      disposed = true;
+      resizeObserver?.disconnect();
+      map?.remove();
     };
   }, []);
 
-  // Handle Dynamic Map Types (Default Streets, Satellite, Terrain)
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
+    if (!leaflet) return;
+    const { L, map } = leaflet;
+    const { url, attribution } = tileLayers[mapType];
+    const layer = L.tileLayer(url, { attribution, maxZoom }).addTo(map);
+    map.getPane("tilePane")?.classList.toggle("filter-streets", mapType === "streets");
+    return () => { layer.remove(); };
+  }, [leaflet, mapType]);
 
-    import("leaflet").then((L) => {
-      const map = mapInstanceRef.current;
-
-      if (currentTileLayerRef.current) {
-        map.removeLayer(currentTileLayerRef.current);
-      }
-
-      let tileUrl = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-      let tileAttribution =
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-      let maxTileZoom = 19;
-
-      if (mapType === "satellite") {
-        tileUrl =
-          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-        tileAttribution =
-          "Tiles &copy; Esri, Maxar, Earthstar Geographics, CNES/Airbus DS";
-        maxTileZoom = 19;
-      } else if (mapType === "terrain") {
-        tileUrl =
-          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}";
-        tileAttribution = "Tiles &copy; Esri &mdash; Sources: USGS, Esri";
-        maxTileZoom = 19;
-      }
-
-      const layer = L.tileLayer(tileUrl, {
-        attribution: tileAttribution,
-        maxZoom: maxTileZoom,
-      }).addTo(map);
-
-      currentTileLayerRef.current = layer;
-
-      const tilePane = map.getContainer().querySelector(".leaflet-tile-pane");
-      if (tilePane) {
-        if (mapType === "streets") {
-          tilePane.classList.add("filter-streets");
-        } else {
-          tilePane.classList.remove("filter-streets");
-        }
-      }
-    });
-  }, [mapType, theme]);
-
-  // Center/Fly to User / Car Location
-  const handleCenterOnUser = () => {
-    if (isNavigating && activeCarPosition && mapInstanceRef.current) {
-      onUserFollowChangeRef.current?.(true);
-      mapInstanceRef.current.flyTo(activeCarPosition, 17, { duration: 1.2 });
-      return;
-    }
-    const target = userLocation;
-    if (target && mapInstanceRef.current) {
-      mapInstanceRef.current.flyTo(target, 11, { duration: 1.2 });
-      if (!isNavigating && userMarkerRef.current && userMarkerRef.current.length > 1) {
-        userMarkerRef.current[1].openPopup();
-      }
-    } else if (onLocateMe) {
-      onLocateMe();
-    }
-  };
-
-  // Google Maps Style User GPS Location Marker
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
+    if (!leaflet || !isNavigating) return;
+    const { map } = leaflet;
+    const pauseFollowing = () => onUserFollowChange?.(false);
+    map.on("dragstart", pauseFollowing);
+    return () => { map.off("dragstart", pauseFollowing); };
+  }, [leaflet, isNavigating, onUserFollowChange]);
 
-    import("leaflet").then((L) => {
-      const map = mapInstanceRef.current;
-
-      userMarkerRef.current.forEach((m) => m.remove());
-      userMarkerRef.current = [];
-
-      if (!userLocation) return;
-
-      const accuracyCircle = L.circle(userLocation, {
-        radius: 3000,
-        stroke: true,
-        weight: 1.5,
-        color: "#4285F4",
-        fill: true,
-        fillColor: "#4285F4",
-        fillOpacity: 0.15,
-      }).addTo(map);
-
-      const googleMapsDot = L.divIcon({
+  useEffect(() => {
+    if (!leaflet || !userLocation || isNavigating) return;
+    const { L, map } = leaflet;
+    const userMarker = L.marker(userLocation, {
+      icon: L.divIcon({
         className: "gmaps-location-marker",
         html: `
           <div class="gmaps-location-pulse" style="position: absolute; top: -8px; left: -8px; width: 40px; height: 40px; border-radius: 50%; background: rgba(66, 133, 244, 0.45); pointer-events: none;"></div>
@@ -273,69 +174,61 @@ export default function MapView({
         iconSize: [24, 24],
         iconAnchor: [12, 12],
         popupAnchor: [0, -14],
-      });
+      }),
+      zIndexOffset: 1500,
+    }).addTo(map);
 
-      const userMarker = L.marker(userLocation, {
-        icon: googleMapsDot,
-        zIndexOffset: 1500,
-      }).addTo(map);
+    userMarker.bindPopup(routePopup("Your location", userLocation.map((coordinate) => coordinate.toFixed(4)).join(", ")));
+    userMarkerRef.current = userMarker;
 
-      userMarker.bindPopup(`
-        <div style="text-align: center; font-family: sans-serif; padding: 3px;">
-          <div style="font-weight: 800; font-size: 13px; color: #1a73e8; display: flex; items-center; justify-content: center; gap: 4px;">
-            <span>📍</span> Your Current Location
-          </div>
-          <div style="font-size: 11px; color: #64748b; margin-top: 3px;">
-            ${userLocation[0].toFixed(4)}° N, ${userLocation[1].toFixed(4)}° E
-          </div>
-          <div style="font-size: 11px; font-weight: 700; color: #16a34a; margin-top: 4px;">
-            ● GPS Device Active
-          </div>
-        </div>
-      `);
+    return () => {
+      userMarker.remove();
+      userMarkerRef.current = null;
+    };
+  }, [leaflet, userLocation, isNavigating]);
 
-      userMarkerRef.current.push(accuracyCircle, userMarker);
+  const handleCenterOnUser = () => {
+    const map = leaflet?.map;
+    if (isNavigating && activeCarPosition && map) {
+      onUserFollowChange?.(true);
+      map.panTo(activeCarPosition);
+    } else if (userLocation && map) {
+      map.setView(userLocation, 11);
+      userMarkerRef.current?.openPopup();
+    } else {
+      onLocateMe?.();
+    }
+  };
 
-      // Fly to user location when updated (only if not actively navigating)
-      if (!isNavigating) {
-        map.flyTo(userLocation, 11, { duration: 1.2 });
-      }
-    });
-  }, [userLocation, isNavigating]);
-
-  // Handle Live Navigation Vehicle Position, Heading, & Road View Zoom
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
+    if (!leaflet) return;
+    const { L, map } = leaflet;
 
-    import("leaflet").then((L) => {
-      const map = mapInstanceRef.current;
+    if (!isNavigating || !activeCarPosition) {
+      navCarMarkerRef.current?.remove();
+      navCarMarkerRef.current = null;
+      return;
+    }
 
-      // Handle Exiting or Inactive Navigation
-      if (!isNavigating || !activeCarPosition) {
-        if (navCarMarkerRef.current) {
-          navCarMarkerRef.current.remove();
-          navCarMarkerRef.current = null;
-        }
+    const marker = navCarMarkerRef.current;
+    if (marker) {
+      marker.setLatLng(activeCarPosition);
+      const previous = previousHeadingRef.current;
+      const rotation = previous + ((carHeading - (previous % 360) + 540) % 360) - 180;
+      const rotator = marker.getElement()?.querySelector<HTMLElement>(".nav-car-rotator");
+      if (rotator) rotator.style.transform = `rotate(${rotation}deg)`;
+      previousHeadingRef.current = rotation;
 
-        // When user stops/exits navigation: smoothly fly back out to full route overview
-        if (prevNavigatingRef.current) {
-          prevNavigatingRef.current = false;
-          if (polylineRef.current) {
-            map.fitBounds(polylineRef.current.getBounds(), {
-              padding: [50, 50],
-              maxZoom: 14,
-              animate: true,
-              duration: 1.2,
-            });
-          }
-        }
-        return;
+      // Leaflet owns the camera during zoom gestures. GPS updates only pan the map.
+      if (isMapFollowActive && !zoomingRef.current && !map.getCenter().equals(activeCarPosition)) {
+        map.panTo(activeCarPosition, { animate: true, duration: 0.35, noMoveStart: true });
       }
+      return;
+    }
 
-      const isStartingNavigation = !prevNavigatingRef.current && isNavigating;
-      prevNavigatingRef.current = true;
-
-      const carIcon = L.divIcon({
+    previousHeadingRef.current = carHeading;
+    navCarMarkerRef.current = L.marker(activeCarPosition, {
+      icon: L.divIcon({
         className: "nav-car-icon-wrapper",
         html: `
           <div class="nav-car-rotator" style="transform: rotate(${carHeading}deg); transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1); width: 44px; height: 44px; position: relative;">
@@ -347,271 +240,180 @@ export default function MapView({
         `,
         iconSize: [44, 44],
         iconAnchor: [22, 22],
-      });
+      }),
+      zIndexOffset: 2500,
+    }).addTo(map);
 
-      if (!navCarMarkerRef.current) {
-        navCarMarkerRef.current = L.marker(activeCarPosition, {
-          icon: carIcon,
-          zIndexOffset: 2500,
-        }).addTo(map);
-      } else {
-        navCarMarkerRef.current.setLatLng(activeCarPosition);
-        navCarMarkerRef.current.setIcon(carIcon);
-      }
+    map.invalidateSize();
+    map.setView(activeCarPosition, navigationZoom, { animate: false });
+  }, [leaflet, isNavigating, activeCarPosition, carHeading, isMapFollowActive]);
 
-      // When starting navigation or if zoomed out: zoom straight into starting point at road view (Zoom 17)
-      if (isStartingNavigation) {
-        onUserFollowChangeRef.current?.(true);
-        map.flyTo(activeCarPosition, 17, {
-          animate: true,
-          duration: 1.6,
-          easeLinearity: 0.25,
-        });
-      } else if (isMapFollowActive) {
-        if (map.getZoom() < 16) {
-          map.flyTo(activeCarPosition, 17, {
-            animate: true,
-            duration: 1.2,
-            easeLinearity: 0.25,
-          });
-        } else {
-          // While cruising along the road at zoom 16-17, smoothly pan to follow vehicle
-          map.panTo(activeCarPosition, {
-            animate: true,
-            duration: 0.5,
-            noMoveStart: true,
-          });
-        }
-      }
-    });
-  }, [isNavigating, activeCarPosition, carHeading, isMapFollowActive]);
-
-  // Handle Base Route Calculation & Polyline Drawing
   useEffect(() => {
-    if (!routeData || !routeData.coordinates || !mapInstanceRef.current) return;
+    if (!leaflet || !routeData || !roadPath?.length) return;
+    const { L, map } = leaflet;
 
-    let cancelled = false;
-
-    import("leaflet").then(async (L) => {
-      const map = mapInstanceRef.current;
-
-      // Clear existing city markers & polyline
-      markersRef.current.forEach((marker) => marker.remove());
-      markersRef.current = [];
-
-      if (polylineRef.current) {
-        polylineRef.current.remove();
-        polylineRef.current = null;
-      }
-
-      const greenIcon = L.icon({
-        iconUrl:
-          "https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png",
-        shadowUrl:
-          "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png",
+    const markers = routeData.coordinates.map((coord, index) => {
+      const isStart = index === 0;
+      const isDestination = index === routeData.coordinates.length - 1;
+      const color = isStart ? "green" : isDestination ? "red" : "blue";
+      const icon = L.icon({
+        iconUrl: `https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-${color}.png`,
+        shadowUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png",
         iconSize: [25, 41],
         iconAnchor: [12, 41],
         popupAnchor: [1, -34],
         shadowSize: [41, 41],
       });
-
-      const blueIcon = L.icon({
-        iconUrl:
-          "https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png",
-        shadowUrl:
-          "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png",
-        iconSize: [25, 41],
-        iconAnchor: [12, 41],
-        popupAnchor: [1, -34],
-        shadowSize: [41, 41],
-      });
-
-      const redIcon = L.icon({
-        iconUrl:
-          "https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png",
-        shadowUrl:
-          "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png",
-        iconSize: [25, 41],
-        iconAnchor: [12, 41],
-        popupAnchor: [1, -34],
-        shadowSize: [41, 41],
-      });
-
-      // Markers for each city
-      routeData.coordinates.forEach((coord, index) => {
-        let icon = blueIcon;
-        let popupText = `<b>🔵 ${routeData.path[index]}</b><br>Via point #${index}`;
-
-        if (index === 0) {
-          icon = greenIcon;
-          popupText = `<b>🟢 ${routeData.path[index]}</b><br>Starting Point`;
-        } else if (index === routeData.coordinates.length - 1) {
-          icon = redIcon;
-          popupText = `<b>🔴 ${routeData.path[index]}</b><br>Destination`;
-        }
-
-        const marker = L.marker(coord, { icon }).addTo(map);
-        marker.bindPopup(popupText);
-        markersRef.current.push(marker);
-      });
-
-      // Road geometry
-      const roadPath =
-        routeData.geometry &&
-        routeData.geometry.length > routeData.coordinates.length
-          ? routeData.geometry
-          : await fetchRoadGeometry(routeData.coordinates);
-
-      if (cancelled || !mapInstanceRef.current) return;
-
-      // Draw highway polyline (clean and bold)
-      const polyline = L.polyline(roadPath, {
-        color:
-          mapType === "satellite"
-            ? "#38bdf8"
-            : theme === "dark"
-            ? "#60a5fa"
-            : "#2563eb",
-        weight: 6,
-        opacity: 0.95,
-        smoothFactor: 1,
-        lineJoin: "round",
-        lineCap: "round",
-      }).addTo(map);
-
-      polyline.bindPopup(
-        `<b>Route Details</b><br>` +
-          `Distance: ${routeData.distance.toFixed(2)} km<br>` +
-          `Est. Travel Time: ${routeData.time}<br>` +
-          `Connected Cities: ${routeData.path.length}`
-      );
-
-      polylineRef.current = polyline;
-
-      // Cache toll plazas and amenities for instantaneous toggle without re-fetching
-      tollsDataRef.current = getRouteTollPlazas(roadPath, routeData.distance);
-      amenitiesDataRef.current = getRouteAmenities(roadPath, routeData.distance);
-
-      // Refit bounds
-      if (!isNavigating) {
-        const boundsToFit = userLocation
-          ? L.latLngBounds([...roadPath, userLocation])
-          : L.latLngBounds(roadPath);
-        map.fitBounds(boundsToFit, { padding: [50, 50] });
-      }
+      const label = isStart ? "Starting point" : isDestination ? "Destination" : `Via point ${index}`;
+      return L.marker(coord, { icon })
+        .bindPopup(routePopup(routeData.path[index] || label, label))
+        .addTo(map);
     });
+
+    const polyline = L.polyline(roadPath, {
+      weight: 6,
+      opacity: 0.95,
+      dashArray: routeIsApproximate ? "9 10" : undefined,
+    }).bindPopup(routePopup(
+      routeIsApproximate ? "Approximate route" : "Route details",
+      `Distance: ${routeData.distance.toFixed(2)} km`,
+      `Est. travel time: ${routeData.time}`,
+      `Connected cities: ${routeData.path.length}`,
+    )).addTo(map);
+    polylineRef.current = polyline;
 
     return () => {
-      cancelled = true;
+      markers.forEach((marker) => marker.remove());
+      polyline.remove();
+      polylineRef.current = null;
     };
-  }, [routeData, theme, userLocation, isNavigating, mapType]);
+  }, [leaflet, routeData, roadPath, routeIsApproximate]);
 
-  // Handle Instantaneous Amenities & Toll Markers Rendering (Allows User to Toggle On/Off to Unhide Route)
   useEffect(() => {
-    if (!mapInstanceRef.current || !routeData) return;
+    polylineRef.current?.setStyle({ color: routeColor });
+  }, [leaflet, routeData, routeColor]);
 
-    import("leaflet").then((L) => {
-      const map = mapInstanceRef.current;
+  useEffect(() => {
+    if (!leaflet || isNavigating) return;
+    const { L, map } = leaflet;
 
-      // Clear existing markers
-      tollMarkersRef.current.forEach((m) => m.remove());
-      tollMarkersRef.current = [];
-      amenityMarkersRef.current.forEach((m) => m.remove());
-      amenityMarkersRef.current = [];
+    if (roadPath?.length) {
+      map.invalidateSize();
+      const desktop = window.matchMedia("(min-width: 640px)").matches;
+      map.fitBounds(L.latLngBounds(roadPath), {
+        // Account for the route sidebar on desktop and the bottom sheet on phones.
+        paddingTopLeft: [desktop ? 450 : 24, 40],
+        paddingBottomRight: [24, desktop ? 40 : 100],
+        maxZoom: 14,
+        animate: false,
+      });
+    } else if (userLocation) {
+      map.setView(userLocation, 11);
+    }
+  }, [leaflet, isNavigating, roadPath, userLocation]);
 
-      // 1. Render NHAI Toll Plazas if toggled ON
-      if (showTolls) {
-        const tollIcon = L.divIcon({
-          className: "nhai-toll-icon-wrapper",
-          html: `<div class="nhai-toll-badge" title="NHAI FASTag Toll Plaza">₹</div>`,
-          iconSize: [26, 26],
-          iconAnchor: [13, 13],
-          popupAnchor: [0, -14],
-        });
+  const toggleAllAmenities = () => {
+    const show = !(showTolls || showFuel || showCng || showEv);
+    setShowTolls(show);
+    setShowFuel(show);
+    setShowCng(show);
+    setShowEv(show);
+  };
 
-        tollsDataRef.current.forEach((plaza) => {
-          const tollMarker = L.marker(plaza.coordinate, {
-            icon: tollIcon,
-            zIndexOffset: 800,
-          }).addTo(map);
+  useEffect(() => {
+    if (!leaflet) return;
+    const { L, map } = leaflet;
+    const markers: Marker[] = [];
 
-          tollMarker.bindPopup(`
-            <div style="font-family: sans-serif; padding: 3px; min-width: 175px;">
-              <div style="font-weight: 800; font-size: 13px; color: #b45309; display: flex; align-items: center; gap: 4px;">
-                <span>🟡</span> ${plaza.name}
-              </div>
-              <div style="font-size: 11px; color: #64748b; margin-top: 3px;">
-                Corridor: <strong>${plaza.highway}</strong>
-              </div>
-              ${
-                plaza.distanceFromStartKm
-                  ? `<div style="font-size: 10px; color: #94a3b8; margin-top: 1px;">Route location: ~${plaza.distanceFromStartKm} km along highway</div>`
-                  : ""
-              }
-              <div style="font-size: 11px; font-weight: 700; color: #0f172a; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px;">
-                Car/SUV FASTag: ₹${plaza.standardFeeInr}
-              </div>
-              <div style="font-size: 10px; font-weight: 700; color: #16a34a; margin-top: 2px;">
-                ● Motorcycles: 100% Toll-Exempt (MoRTH)
-              </div>
-            </div>
-          `);
+    // Render the enabled toll estimates and sample stops.
+    if (showTolls) {
+      const tollIcon = L.divIcon({
+        className: "nhai-toll-icon-wrapper",
+        html: `<div class="nhai-toll-badge" title="Estimated toll">₹</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
+        popupAnchor: [0, -14],
+      });
 
-          tollMarkersRef.current.push(tollMarker);
-        });
-      }
-
-      // 2. Render Fuel, CNG, and EV Amenities if toggled ON
-      amenitiesDataRef.current.forEach((amenity) => {
-        if (amenity.type === "fuel" && !showFuel) return;
-        if (amenity.type === "cng" && !showCng) return;
-        if (amenity.type === "ev" && !showEv) return;
-
-        let badgeHtml = "⛽";
-        let badgeClass = "fuel-station-badge";
-        let headerColor = "#1d4ed8";
-
-        if (amenity.type === "cng") {
-          badgeHtml = "CNG";
-          badgeClass = "cng-station-badge";
-          headerColor = "#15803d";
-        } else if (amenity.type === "ev") {
-          badgeHtml = "⚡";
-          badgeClass = "ev-station-badge";
-          headerColor = "#6d28d9";
-        }
-
-        const icon = L.divIcon({
-          className: "amenity-icon-wrapper",
-          html: `<div class="${badgeClass}" title="${amenity.name}">${badgeHtml}</div>`,
-          iconSize: [24, 24],
-          iconAnchor: [12, 12],
-          popupAnchor: [0, -14],
-        });
-
-        const amenityMarker = L.marker(amenity.coordinate, {
-          icon,
-          zIndexOffset: 700,
+      overlayData.tolls.forEach((plaza) => {
+        const tollMarker = L.marker(plaza.coordinate, {
+          icon: tollIcon,
+          zIndexOffset: 800,
         }).addTo(map);
 
-        amenityMarker.bindPopup(`
-          <div style="font-family: sans-serif; padding: 3px; min-width: 185px;">
-            <div style="font-weight: 800; font-size: 13px; color: ${headerColor}; display: flex; align-items: center; gap: 4px;">
-              <span>${amenity.type === "fuel" ? "⛽" : amenity.type === "cng" ? "🟢" : "⚡"}</span> ${amenity.name}
+        tollMarker.bindPopup(`
+          <div style="font-family: sans-serif; padding: 3px; min-width: 175px;">
+            <div style="font-weight: 800; font-size: 13px; color: #b45309; display: flex; align-items: center; gap: 4px;">
+              <span>🟡</span> ${plaza.name}
             </div>
-            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">
-              Brand: <strong>${amenity.brand}</strong> &bull; ~${amenity.distanceFromStartKm} km
+            <div style="font-size: 11px; color: #64748b; margin-top: 3px;">
+              Corridor: <strong>${plaza.highway}</strong>
             </div>
-            <div style="font-size: 10px; color: #475569; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px; line-height: 1.4;">
-              ${amenity.facilities.map((f) => `<div>• ${f}</div>`).join("")}
+            ${
+              plaza.distanceFromStartKm
+                ? `<div style="font-size: 10px; color: #94a3b8; margin-top: 1px;">Route location: ~${plaza.distanceFromStartKm} km along highway</div>`
+                : ""
+            }
+            <div style="font-size: 11px; font-weight: 700; color: #0f172a; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px;">
+              Estimated FASTag fee: ₹${plaza.standardFeeInr}
             </div>
           </div>
         `);
 
-        amenityMarkersRef.current.push(amenityMarker);
+        markers.push(tollMarker);
       });
+    }
+
+    overlayData.amenities.forEach((amenity) => {
+      if (amenity.type === "fuel" && !showFuel) return;
+      if (amenity.type === "cng" && !showCng) return;
+      if (amenity.type === "ev" && !showEv) return;
+
+      let badgeHtml = "⛽";
+      let badgeClass = "fuel-station-badge";
+      let headerColor = "#1d4ed8";
+
+      if (amenity.type === "cng") {
+        badgeHtml = "CNG";
+        badgeClass = "cng-station-badge";
+        headerColor = "#15803d";
+      } else if (amenity.type === "ev") {
+        badgeHtml = "⚡";
+        badgeClass = "ev-station-badge";
+        headerColor = "#6d28d9";
+      }
+
+      const icon = L.divIcon({
+        className: "amenity-icon-wrapper",
+        html: `<div class="${badgeClass}" title="${amenity.name}">${badgeHtml}</div>`,
+        iconSize: [24, 24],
+        iconAnchor: [12, 12],
+        popupAnchor: [0, -14],
+      });
+
+      const amenityMarker = L.marker(amenity.coordinate, {
+        icon,
+        zIndexOffset: 700,
+      }).addTo(map);
+
+      amenityMarker.bindPopup(`
+        <div style="font-family: sans-serif; padding: 3px; min-width: 185px;">
+          <div style="font-weight: 800; font-size: 13px; color: ${headerColor}; display: flex; align-items: center; gap: 4px;">
+            <span>${amenity.type === "fuel" ? "⛽" : amenity.type === "cng" ? "🟢" : "⚡"}</span> ${amenity.name}
+          </div>
+          <div style="font-size: 11px; color: #64748b; margin-top: 2px;">
+            Approx. route position: ${amenity.distanceFromStartKm} km
+          </div>
+          <div style="font-size: 10px; color: #475569; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px; line-height: 1.4;">
+            ${amenity.facilities.map((f) => `<div>• ${f}</div>`).join("")}
+          </div>
+        </div>
+      `);
+
+      markers.push(amenityMarker);
     });
-  }, [showTolls, showFuel, showCng, showEv, routeData]);
+    return () => { markers.forEach((marker) => marker.remove()); };
+  }, [leaflet, overlayData, showTolls, showFuel, showCng, showEv]);
 
   return (
     <div className="relative w-full h-full bg-slate-100 dark:bg-slate-950 overflow-hidden">
@@ -640,8 +442,8 @@ export default function MapView({
             <div className="glass-card rounded-xl p-2.5 text-left text-[11px] text-gray-600 dark:text-gray-400 space-y-1">
               <p className="font-bold text-gray-700 dark:text-gray-200">Network Highlights:</p>
               <p>• 105 Indian cities connected across 161 national highway corridors</p>
-              <p>• Highway fuel stations, CNG gas pumps & EV fast chargers</p>
-              <p>• Official NHAI Toll Plazas with FASTag rates and 2-wheeler toll exemption</p>
+              <p>• Sample fuel, CNG and EV stops along the route</p>
+              <p>• Estimated tolls for supported routes</p>
             </div>
           </div>
         </div>
@@ -676,7 +478,7 @@ export default function MapView({
 
           {!isLegendCollapsed && (
             <div className="space-y-1.5">
-                {userLocation && (
+                {userLocation && !isNavigating && (
                   <div className="flex items-center gap-2 py-0.5">
                     <div className="w-3 h-3 rounded-full bg-blue-600 ring-2 ring-white shadow-sm flex-shrink-0"></div>
                     <span className="font-semibold text-blue-600 dark:text-blue-400">Your Location</span>
@@ -694,7 +496,9 @@ export default function MapView({
                 {/* Highway Route */}
                 <div className="flex items-center gap-2 py-0.5">
                   <div className="w-5 h-1.5 bg-blue-600 dark:bg-blue-400 rounded-full flex-shrink-0"></div>
-                  <span className="font-medium text-gray-700 dark:text-gray-300">Highway Route</span>
+                  <span className="font-medium text-gray-700 dark:text-gray-300">
+                    {routeIsApproximate ? "Approximate Route" : "Highway Route"}
+                  </span>
                 </div>
 
               {/* Interactive Amenities Toggle Section (Allows Hiding to reveal clean route) */}
@@ -719,7 +523,7 @@ export default function MapView({
                       <div className="w-4 h-4 rounded-full bg-amber-500 text-white text-[10px] font-black flex items-center justify-center flex-shrink-0 shadow-sm">
                         ₹
                       </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">NHAI Toll (₹)</span>
+                      <span className="text-gray-700 dark:text-gray-300 font-medium">Estimated Toll</span>
                     </div>
                     <input
                       type="checkbox"
@@ -735,7 +539,7 @@ export default function MapView({
                       <div className="w-4 h-4 rounded-full bg-blue-600 text-white text-[9px] flex items-center justify-center flex-shrink-0 shadow-sm">
                         ⛽
                       </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">Fuel Station</span>
+                      <span className="text-gray-700 dark:text-gray-300 font-medium">Sample Fuel Stops</span>
                     </div>
                     <input
                       type="checkbox"
@@ -751,7 +555,7 @@ export default function MapView({
                       <div className="w-4 h-4 rounded-full bg-emerald-600 text-white text-[7.5px] font-black flex items-center justify-center flex-shrink-0 shadow-sm">
                         CNG
                       </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">Gas Station (CNG)</span>
+                      <span className="text-gray-700 dark:text-gray-300 font-medium">Sample CNG Stops</span>
                     </div>
                     <input
                       type="checkbox"
@@ -767,7 +571,7 @@ export default function MapView({
                       <div className="w-4 h-4 rounded-full bg-purple-600 text-white text-[9px] flex items-center justify-center flex-shrink-0 shadow-sm">
                         ⚡
                       </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">EV Fast Charger</span>
+                      <span className="text-gray-700 dark:text-gray-300 font-medium">Sample EV Stops</span>
                     </div>
                     <input
                       type="checkbox"
@@ -782,20 +586,42 @@ export default function MapView({
           )}
         </div>
 
-      {/* Floating Map Controls (Bottom-Right: Map Type Layers & My Location) */}
+      {/* Floating map controls above the navigation status bar. */}
       <div
         className={`absolute ${
           isNavigating
-            ? "bottom-36 sm:bottom-6"
+            ? "bottom-24 flex-row items-center"
             : routeData
-            ? "bottom-24 sm:bottom-6"
-            : "bottom-6"
-        } right-3 sm:right-4 z-[1000] flex flex-col items-end gap-2.5 sm:gap-3 pointer-events-auto transition-all`}
+            ? "bottom-28 sm:bottom-6 flex-col items-end"
+            : "bottom-6 flex-col items-end"
+        } right-3 sm:right-4 z-[1000] flex gap-2.5 sm:gap-3 pointer-events-auto`}
       >
+          <div className="glass-panel flex rounded-2xl overflow-hidden">
+            <button
+              type="button"
+              onClick={() => leaflet?.map.zoomOut(1, { animate: false })}
+              disabled={!leaflet || zoom <= minZoom}
+              aria-label="Zoom out"
+              title="Zoom out"
+              className="w-12 h-12 flex items-center justify-center border-r border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:-outline-offset-2 touch-manipulation"
+            >
+              <Minus className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => leaflet?.map.zoomIn(1, { animate: false })}
+              disabled={!leaflet || zoom >= maxZoom}
+              aria-label="Zoom in"
+              title="Zoom in"
+              className="w-12 h-12 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:-outline-offset-2 touch-manipulation"
+            >
+              <Plus className="w-5 h-5" />
+            </button>
+          </div>
           {/* Map Type (Layers) Quick Selector Button */}
           <div className="relative">
             {showMapTypeMenu && (
-              <div className="absolute bottom-0 right-14 glass-panel rounded-2xl p-2.5 shadow-2xl flex items-center gap-2 border border-white/60 dark:border-white/10 z-[1001] animate-in fade-in slide-in-from-right-4 duration-200 whitespace-nowrap">
+              <div className={`absolute ${isNavigating ? "bottom-14 -right-14" : "bottom-0 right-14"} glass-panel rounded-2xl p-2.5 shadow-2xl flex items-center gap-2 border border-white/60 dark:border-white/10 z-[1001] animate-in fade-in slide-in-from-right-4 duration-200 whitespace-nowrap`}>
                 <button
                   type="button"
                   onClick={() => {
@@ -855,6 +681,8 @@ export default function MapView({
             <button
               type="button"
               onClick={() => setShowMapTypeMenu(!showMapTypeMenu)}
+              aria-label="Change map view"
+              aria-expanded={showMapTypeMenu}
               className="w-12 h-12 rounded-2xl glass-panel hover:bg-white dark:hover:bg-slate-800 text-gray-700 dark:text-gray-200 shadow-2xl flex items-center justify-center transition transform active:scale-95 border border-white/60 dark:border-white/10 group"
               title="Change Map View (Default, Satellite, Terrain)"
             >
@@ -868,7 +696,8 @@ export default function MapView({
             onClick={handleCenterOnUser}
             disabled={locating}
             className="w-12 h-12 rounded-2xl glass-panel hover:bg-white dark:hover:bg-slate-800 text-gray-700 dark:text-gray-200 shadow-2xl flex items-center justify-center transition transform active:scale-95 disabled:opacity-50 border border-white/60 dark:border-white/10"
-            title={userLocation ? "Center map on your location" : "Locate your position"}
+            title={isNavigating ? "Center map on vehicle" : userLocation ? "Center map on your location" : "Locate your position"}
+            aria-label={isNavigating ? "Center map on vehicle" : userLocation ? "Center map on your location" : "Locate your position"}
           >
             {locating ? (
               <Loader2 className="w-5 h-5 text-blue-600 dark:text-blue-400 animate-spin" />

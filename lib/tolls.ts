@@ -1,7 +1,4 @@
-/**
- * NHAI Toll Plazas along Indian National Highway corridors
- * With precision route-snapping so markers stay directly on the highway line at all zoom levels.
- */
+import { coordinateAtDistance, nearestRoutePosition, routeDistancesKm } from "./route-overlay-geometry";
 
 export interface TollPlaza {
   id: string;
@@ -184,128 +181,49 @@ const KNOWN_TOLL_PLAZAS: CatalogTollPlaza[] = [
   },
 ];
 
-/**
- * Calculates great circle distance between two points in km
- */
-function distKm(c1: [number, number], c2: [number, number]): number {
-  const dLat = ((c2[0] - c1[0]) * Math.PI) / 180;
-  const dLon = ((c2[1] - c1[1]) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((c1[0] * Math.PI) / 180) *
-      Math.cos((c2[0] * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-/**
- * Identify all NHAI toll plazas positioned along a given highway route polyline.
- * Snaps all toll plaza markers EXACTLY to the highway polyline vertices so that
- * when zooming in on the map, markers remain locked right in the center of the road.
- */
 export function getRouteTollPlazas(
   polyline: [number, number][],
-  totalDistanceKm: number
+  _totalDistanceKm: number
 ): TollPlaza[] {
-  if (!polyline || polyline.length < 2) return [];
+  if (polyline.length < 2) return [];
 
-  // 1. Calculate cumulative distance along polyline segments
-  const cumDist: number[] = [0];
-  for (let i = 1; i < polyline.length; i++) {
-    cumDist.push(cumDist[i - 1] + distKm(polyline[i - 1], polyline[i]));
-  }
-  const totalPolylineDist = cumDist[cumDist.length - 1];
-
+  const distances = routeDistancesKm(polyline);
+  const totalKm = distances[distances.length - 1];
   const matchedPlazas: TollPlaza[] = [];
-  const addedTollPositions: number[] = []; // Distance along route in km
+  const matchedDistances: number[] = [];
 
-  // 2. Search known catalog plazas and SNAP them to the closest vertex on the polyline
   for (const catalogPlaza of KNOWN_TOLL_PLAZAS) {
-    let closestIdx = -1;
-    let closestDist = Infinity;
+    const { targetKm, offsetKm } = nearestRoutePosition(catalogPlaza.rawCoordinate, polyline, distances);
+    if (offsetKm > 0.5 || targetKm < 0.1 || targetKm > totalKm - 0.1) continue;
 
-    for (let i = 0; i < polyline.length; i++) {
-      const d = distKm(catalogPlaza.rawCoordinate, polyline[i]);
-      if (d < closestDist) {
-        closestDist = d;
-        closestIdx = i;
-      }
-    }
-
-    // If within 15 km of the highway corridor, match and snap directly to the road coordinate
-    if (closestDist <= 15 && closestIdx !== -1) {
-      const distFromStart = cumDist[closestIdx];
-
-      // Avoid placing a toll within 10 km of the route start or end
-      if (distFromStart > 10 && distFromStart < totalPolylineDist - 10) {
-        // Prevent duplicate placement within 20 km
-        const isDuplicate = addedTollPositions.some(
-          (pos) => Math.abs(pos - distFromStart) < 20
-        );
-
-        if (!isDuplicate) {
-          matchedPlazas.push({
-            id: catalogPlaza.id,
-            name: catalogPlaza.name,
-            // CRITICAL: Use the exact snapped road coordinate so zoom position is perfect
-            coordinate: [polyline[closestIdx][0], polyline[closestIdx][1]],
-            highway: catalogPlaza.highway,
-            standardFeeInr: catalogPlaza.standardFeeInr,
-            distanceFromStartKm: Math.round(distFromStart),
-          });
-          addedTollPositions.push(distFromStart);
-        }
-      }
-    }
+    matchedPlazas.push({
+      id: catalogPlaza.id,
+      name: catalogPlaza.name,
+      coordinate: catalogPlaza.rawCoordinate,
+      highway: catalogPlaza.highway,
+      standardFeeInr: catalogPlaza.standardFeeInr,
+      distanceFromStartKm: Math.round(targetKm),
+    });
+    matchedDistances.push(targetKm);
   }
 
-  // 3. For long highway segments without a cataloged plaza, sample toll plazas
-  // every ~65 km per NHAI national highway spacing guidelines
+  // Use clearly labeled sample markers where the catalog has no nearby match.
   const targetSpacingKm = 65;
-  const numIntervals = Math.floor(totalPolylineDist / targetSpacingKm);
-
-  for (let k = 1; k <= numIntervals; k++) {
+  for (let k = 1; k * targetSpacingKm < totalKm - 15; k++) {
     const targetKm = k * targetSpacingKm;
+    if (matchedDistances.some((position) => Math.abs(position - targetKm) < 25)) continue;
 
-    // Do not place within 15 km of start or destination
-    if (targetKm < 15 || targetKm > totalPolylineDist - 15) continue;
-
-    // Ensure it's not within 25 km of an already added plaza
-    const tooClose = addedTollPositions.some((pos) => Math.abs(pos - targetKm) < 25);
-    if (tooClose) continue;
-
-    // Find the polyline vertex corresponding to targetKm
-    let bestIdx = 0;
-    let bestDelta = Infinity;
-    for (let i = 0; i < cumDist.length; i++) {
-      const delta = Math.abs(cumDist[i] - targetKm);
-      if (delta < bestDelta) {
-        bestDelta = delta;
-        bestIdx = i;
-      }
-    }
-
-    const roadCoord = polyline[bestIdx];
-    if (roadCoord) {
-      const tollIndex = matchedPlazas.length + 1;
-      matchedPlazas.push({
-        id: `nhai-plaza-km-${Math.round(targetKm)}`,
-        name: `NHAI Toll Plaza (FASTag)`,
-        // Exactly on the road polyline
-        coordinate: [roadCoord[0], roadCoord[1]],
-        highway: `National Highway Corridor (Km ${Math.round(targetKm)})`,
-        standardFeeInr: 90 + ((k * 15) % 45),
-        distanceFromStartKm: Math.round(targetKm),
-      });
-      addedTollPositions.push(targetKm);
-    }
+    matchedPlazas.push({
+      id: `sample-toll-${targetKm}`,
+      name: "Sample toll point",
+      coordinate: coordinateAtDistance(polyline, distances, targetKm),
+      highway: "Route corridor",
+      standardFeeInr: 90 + ((k * 15) % 45),
+      distanceFromStartKm: targetKm,
+    });
   }
 
-  // Sort plazas by distance from start so they appear sequentially along the route
-  matchedPlazas.sort(
+  return matchedPlazas.sort(
     (a, b) => (a.distanceFromStartKm || 0) - (b.distanceFromStartKm || 0)
   );
-
-  return matchedPlazas;
 }

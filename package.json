@@ -2,35 +2,36 @@
   "name": "ai-navigation-system",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=20.9.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
-    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "typecheck": "next typegen && tsc --noEmit",
     "flask": "cd python-backend && python app.py",
     "flask:venv": "cd python-backend && .\\venv312\\python.exe app.py",
-    "test:backend": "cd python-backend && .\\venv312\\Scripts\\pytest.exe -v tests/test_navigation.py"
+    "test:backend": "cd python-backend && python -m pytest -v tests/test_navigation.py"
   },
   "dependencies": {
-    "next": "14.2.3",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "next": "16.4.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "leaflet": "^1.9.4",
-    "react-leaflet": "^4.2.1",
-    "axios": "^1.6.8",
-    "lucide-react": "^0.378.0"
+    "lucide-react": "^0.577.0"
   },
   "devDependencies": {
     "@types/node": "^20",
-    "@types/react": "^18",
-    "@types/react-dom": "^18",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
     "@types/leaflet": "^1.9.11",
     "autoprefixer": "^10.4.19",
-    "postcss": "^8.4.38",
+    "postcss": "^8.5.34",
     "tailwindcss": "^3.4.3",
     "typescript": "^5",
-    "eslint": "^8",
-    "eslint-config-next": "14.2.3"
+    "eslint": "^9",
+    "eslint-config-next": "16.4.6"
   }
 }
