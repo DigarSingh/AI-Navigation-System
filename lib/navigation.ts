@@ -72,12 +72,19 @@ export function createRouteTracker(geometry: Coordinate[], steps: RouteStep[]) {
     return previousManeuver;
   });
   let furthestMeters = 0;
+  let lastFix: Coordinate | null = null;
 
-  return ([latitude, longitude]: Coordinate, accuracy: number): RouteProgress | null => {
+  return (position: Coordinate, accuracy: number): RouteProgress | null => {
+    const [latitude, longitude] = position;
     const metersPerLatitude = 111_195;
     const metersPerLongitude = metersPerLatitude * Math.cos(latitude * Math.PI / 180);
+    const travelAllowance = lastFix
+      ? distanceMeters(lastFix, position) * 1.5 + Math.max(30, accuracy * 2)
+      : 0;
     let closestDistanceSquared = Infinity;
     let closestProgress = 0;
+    let nearbyDistanceSquared = Infinity;
+    let nearbyProgress = 0;
     let traveled = 0;
 
     for (const { start, end, length } of segments) {
@@ -88,16 +95,28 @@ export function createRouteTracker(geometry: Coordinate[], steps: RouteStep[]) {
       const squaredLength = dx * dx + dy * dy;
       const fraction = squaredLength ? Math.max(0, Math.min(1, -(x * dx + y * dy) / squaredLength)) : 0;
       const distanceSquared = (x + fraction * dx) ** 2 + (y + fraction * dy) ** 2;
+      const progress = traveled + fraction * length;
 
       if (distanceSquared < closestDistanceSquared) {
         closestDistanceSquared = distanceSquared;
-        closestProgress = traveled + fraction * length;
+        closestProgress = progress;
+      }
+      if (lastFix && Math.abs(progress - furthestMeters) <= travelAllowance && distanceSquared < nearbyDistanceSquared) {
+        nearbyDistanceSquared = distanceSquared;
+        nearbyProgress = progress;
       }
       traveled += length;
     }
 
-    if (closestDistanceSquared > Math.max(60, accuracy * 2) ** 2) return null;
+    const offRouteDistanceSquared = Math.max(60, accuracy * 2) ** 2;
+    if (closestDistanceSquared > offRouteDistanceSquared) return null;
 
+    // When roads are closer than the GPS uncertainty, prefer the section consistent with recent travel.
+    const nearbyThreshold = Math.sqrt(closestDistanceSquared) + Math.min(accuracy, 20);
+    if (nearbyDistanceSquared <= Math.min(offRouteDistanceSquared, nearbyThreshold ** 2)) {
+      closestProgress = nearbyProgress;
+    }
+    lastFix = position;
     furthestMeters = Math.max(furthestMeters, closestProgress);
     let stepIndex = maneuverMeters.findIndex((meters) => meters > furthestMeters + 8);
     if (stepIndex === -1) stepIndex = steps.length - 1;
@@ -107,7 +126,7 @@ export function createRouteTracker(geometry: Coordinate[], steps: RouteStep[]) {
       stepIndex,
       remainingFraction: remainingMeters / totalMeters,
       distanceToManeuverKm: Math.max(0, maneuverMeters[stepIndex] - furthestMeters) / 1000,
-      arrived: remainingMeters <= 20 && distanceMeters([latitude, longitude], geometry[geometry.length - 1]) <= 30,
+      arrived: remainingMeters <= 20 && distanceMeters(position, geometry[geometry.length - 1]) <= 30,
     };
   };
 }

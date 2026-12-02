@@ -59,6 +59,7 @@ export interface RouteData {
 }
 
 const GPS_LOCATION = "Your Location";
+const MAX_GUIDANCE_ACCURACY_METERS = 60;
 
 function routeSteps(route: RouteData): RouteStep[] {
   if (route.steps?.length) return route.steps;
@@ -227,7 +228,6 @@ export default function Home() {
     setCarHeading(geometry[1] ? bearing(start, geometry[1]) : 0);
 
     if (isRoutePreview) return;
-    speakInstruction(steps[0].instruction);
     if (!navigator.geolocation) {
       setGpsLost(true);
       return;
@@ -235,14 +235,26 @@ export default function Home() {
 
     const track = createRouteTracker(geometry, steps);
     let previous: { position: [number, number]; timestamp: number } | null = null;
-    let announcedStep = 0;
+    let announcedStep = -1;
     let arrivalAnnounced = false;
+    const pauseVoiceGuidance = () => {
+      if (announcedStep < 0 || arrivalAnnounced) return;
+      announcedStep = -1;
+      window.speechSynthesis?.cancel();
+    };
     const watchId = navigator.geolocation.watchPosition(
       ({ coords, timestamp }) => {
         if (watchIdRef.current !== watchId) return;
         const position: [number, number] = [coords.latitude, coords.longitude];
         setGpsAccuracy(coords.accuracy);
         setGpsLost(false);
+        if (coords.accuracy > MAX_GUIDANCE_ACCURACY_METERS) {
+          previous = null;
+          setCurrentSpeedKmh(null);
+          setSpeedStatus("unavailable");
+          pauseVoiceGuidance();
+          return;
+        }
         setActiveCarPosition(position);
 
         const displacement = previous ? distanceMeters(previous.position, position) : 0;
@@ -269,15 +281,18 @@ export default function Home() {
         }
         if (!previous || seconds >= 1) previous = { position, timestamp };
 
-        if (!track || coords.accuracy > 60 || arrivalAnnounced) return;
+        if (!track || arrivalAnnounced) return;
         const next = track(position, coords.accuracy);
         setIsOffRoute(!next);
-        if (!next) return;
+        if (!next) {
+          pauseVoiceGuidance();
+          return;
+        }
         setProgress(next);
+        setCurrentStepIndex(next.stepIndex);
 
         if (next.stepIndex !== announcedStep) {
           announcedStep = next.stepIndex;
-          setCurrentStepIndex(next.stepIndex);
           if (!next.arrived && steps[next.stepIndex].type !== "arrive") {
             speakInstruction(steps[next.stepIndex].instruction);
           }
@@ -293,6 +308,7 @@ export default function Home() {
         setGpsLost(true);
         setCurrentSpeedKmh(null);
         setSpeedStatus("unavailable");
+        pauseVoiceGuidance();
       },
       { enableHighAccuracy: true, timeout: 20_000, maximumAge: 1000 }
     );
@@ -410,10 +426,6 @@ export default function Home() {
     setIsAlternateSelected(false);
   };
 
-  const handleRecenterMap = () => {
-    setIsMapFollowActive(true);
-  };
-
   // Swipe gesture handlers for mobile bottom sheet
   const handleTouchStart = (e: React.TouchEvent) => {
     touchStartYRef.current = e.touches[0].clientY;
@@ -523,10 +535,11 @@ export default function Home() {
               onLocateMe={handleLocateMe}
               locating={locating}
               isNavigating={isNavigating}
+              isRoutePreview={isRoutePreview}
               activeCarPosition={activeCarPosition}
               carHeading={carHeading}
               isMapFollowActive={isMapFollowActive}
-              onUserFollowChange={(following) => setIsMapFollowActive(following)}
+              onUserFollowChange={setIsMapFollowActive}
             />
           </div>
 
@@ -718,26 +731,21 @@ export default function Home() {
             <NavigationHUD
               steps={steps}
               currentStepIndex={currentStepIndex}
-              totalDistanceKm={displayedRouteData.distance}
               remainingDistanceKm={displayedRouteData.distance * (progress?.remainingFraction ?? 1)}
               distanceToManeuverKm={progress?.stepIndex === currentStepIndex ? progress.distanceToManeuverKm : undefined}
               remainingMinutes={displayedRouteData.predicted_hours === undefined ? undefined :
                 displayedRouteData.predicted_hours * 60 * (progress?.remainingFraction ?? 1)}
               estimatedTime={displayedRouteData.time}
               isRoutePreview={isRoutePreview}
+              isManeuverPreview={!!progress && progress.stepIndex !== currentStepIndex}
               isOffRoute={isOffRoute}
               arrived={progress?.arrived}
               voiceEnabled={voiceEnabled}
-              sourceCity={displayedRouteData.path[0]}
-              destinationCity={
-                displayedRouteData.path[displayedRouteData.path.length - 1]
-              }
               currentSpeedKmh={currentSpeedKmh}
               speedStatus={speedStatus}
               gpsLost={gpsLost}
               gpsAccuracyMeters={gpsAccuracy}
-              isMapFollowActive={isMapFollowActive}
-              onRecenterMap={handleRecenterMap}
+              weakGps={(gpsAccuracy ?? 0) > MAX_GUIDANCE_ACCURACY_METERS}
               onToggleVoice={handleToggleVoice}
               onNextStep={() => showStep(currentStepIndex + 1)}
               onPrevStep={() => showStep(currentStepIndex - 1)}

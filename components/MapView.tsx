@@ -27,6 +27,7 @@ interface MapViewProps {
   onLocateMe?: () => void;
   locating?: boolean;
   isNavigating?: boolean;
+  isRoutePreview?: boolean;
   activeCarPosition?: [number, number] | null;
   carHeading?: number;
   isMapFollowActive?: boolean;
@@ -76,6 +77,7 @@ export default function MapView({
   onLocateMe,
   locating = false,
   isNavigating = false,
+  isRoutePreview = false,
   activeCarPosition = null,
   carHeading = 0,
   isMapFollowActive = true,
@@ -105,6 +107,10 @@ export default function MapView({
   const distance = routeData?.distance ?? 0;
   const routeIsApproximate = routeData?.geometry_is_approximate ?? false;
   const routeColor = mapType === "satellite" ? "#38bdf8" : theme === "dark" ? "#60a5fa" : "#2563eb";
+  const needsRecenter = isNavigating && !isMapFollowActive;
+  const centerLabel = isNavigating
+    ? isRoutePreview ? "Re-center on route" : "Re-center on vehicle"
+    : userLocation ? "Center map on your location" : "Locate your position";
   const overlayData = useMemo(() => ({
     tolls: roadPath ? getRouteTollPlazas(roadPath, distance) : [],
     amenities: roadPath ? getRouteAmenities(roadPath, distance) : [],
@@ -156,10 +162,22 @@ export default function MapView({
   useEffect(() => {
     if (!leaflet || !isNavigating) return;
     const { map } = leaflet;
+    const container = map.getContainer();
     const pauseFollowing = () => onUserFollowChange?.(false);
+    const pauseForKeyboardPan = (event: KeyboardEvent) => {
+      if (event.target === container && !event.altKey && !event.ctrlKey && !event.metaKey &&
+          ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
+        if (isMapFollowActive && !zoomingRef.current) map.stop();
+        pauseFollowing();
+      }
+    };
     map.on("dragstart", pauseFollowing);
-    return () => { map.off("dragstart", pauseFollowing); };
-  }, [leaflet, isNavigating, onUserFollowChange]);
+    container.addEventListener("keydown", pauseForKeyboardPan);
+    return () => {
+      map.off("dragstart", pauseFollowing);
+      container.removeEventListener("keydown", pauseForKeyboardPan);
+    };
+  }, [leaflet, isNavigating, isMapFollowActive, onUserFollowChange]);
 
   useEffect(() => {
     if (!leaflet || !userLocation || isNavigating) return;
@@ -189,9 +207,10 @@ export default function MapView({
 
   const handleCenterOnUser = () => {
     const map = leaflet?.map;
-    if (isNavigating && activeCarPosition && map) {
+    if (isNavigating) {
+      if (!activeCarPosition || !map) return;
+      map.panTo(activeCarPosition, { animate: false });
       onUserFollowChange?.(true);
-      map.panTo(activeCarPosition);
     } else if (userLocation && map) {
       map.setView(userLocation, 11);
       userMarkerRef.current?.openPopup();
@@ -220,8 +239,11 @@ export default function MapView({
       previousHeadingRef.current = rotation;
 
       // Leaflet owns the camera during zoom gestures. GPS updates only pan the map.
-      if (isMapFollowActive && !zoomingRef.current && !map.getCenter().equals(activeCarPosition)) {
-        map.panTo(activeCarPosition, { animate: true, duration: 0.35, noMoveStart: true });
+      if (isMapFollowActive && !zoomingRef.current) {
+        const vehicle = map.latLngToContainerPoint(activeCarPosition);
+        if (vehicle.distanceTo(map.getSize().divideBy(2)) > 1) {
+          map.panTo(activeCarPosition, { animate: true, duration: 0.35, noMoveStart: true });
+        }
       }
       return;
     }
@@ -246,7 +268,7 @@ export default function MapView({
 
     map.invalidateSize();
     map.setView(activeCarPosition, navigationZoom, { animate: false });
-  }, [leaflet, isNavigating, activeCarPosition, carHeading, isMapFollowActive]);
+  }, [leaflet, isNavigating, activeCarPosition, carHeading, isMapFollowActive, zoom]);
 
   useEffect(() => {
     if (!leaflet || !routeData || !roadPath?.length) return;
@@ -454,7 +476,9 @@ export default function MapView({
       {/* Map Legend (Top-Right) with Interactive Show/Hide Toggles */}
       <div
         className={`absolute ${
-          isNavigating ? "top-28 sm:top-4" : "top-3 sm:top-4"
+          isNavigating
+            ? "top-36 max-h-[max(3.25rem,calc(100%_-_19rem))] overflow-y-auto sm:top-44 sm:max-h-[max(3.25rem,calc(100%_-_20.5rem))] xl:top-4 xl:max-h-none"
+            : "top-3 sm:top-4"
         } right-3 sm:right-4 glass-panel rounded-2xl p-2.5 sm:p-3 z-[1000] text-xs max-w-[210px] sm:max-w-[245px] transition-all shadow-2xl`}
       >
         {/* Header with Minimize/Collapse Toggle */}
@@ -690,26 +714,24 @@ export default function MapView({
             </button>
           </div>
 
-          {/* Locate Me Button */}
           <button
             type="button"
             onClick={handleCenterOnUser}
-            disabled={locating}
-            className="w-12 h-12 rounded-2xl glass-panel hover:bg-white dark:hover:bg-slate-800 text-gray-700 dark:text-gray-200 shadow-2xl flex items-center justify-center transition transform active:scale-95 disabled:opacity-50 border border-white/60 dark:border-white/10"
-            title={isNavigating ? "Center map on vehicle" : userLocation ? "Center map on your location" : "Locate your position"}
-            aria-label={isNavigating ? "Center map on vehicle" : userLocation ? "Center map on your location" : "Locate your position"}
+            disabled={isNavigating ? !leaflet || !activeCarPosition : locating}
+            className={`h-12 shrink-0 rounded-2xl shadow-2xl flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 touch-manipulation focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 ${
+              needsRecenter
+                ? "w-12 md:w-auto md:px-3 bg-slate-900 text-white hover:bg-slate-800 border border-emerald-400/60"
+                : "w-12 glass-panel hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            }`}
+            title={centerLabel}
+            aria-label={centerLabel}
           >
-            {locating ? (
+            {locating && !isNavigating ? (
               <Loader2 className="w-5 h-5 text-blue-600 dark:text-blue-400 animate-spin" />
             ) : (
-              <LocateFixed
-                className={`w-5 h-5 ${
-                  userLocation
-                    ? "text-blue-600 dark:text-blue-400 fill-blue-100 dark:fill-blue-950"
-                    : "text-gray-600 dark:text-gray-300"
-                }`}
-              />
+              <LocateFixed aria-hidden="true" className={`w-5 h-5 ${needsRecenter ? "text-emerald-300" : isNavigating || userLocation ? "text-blue-600 dark:text-blue-400" : ""}`} />
             )}
+            {needsRecenter && <span className="hidden md:inline text-xs font-bold whitespace-nowrap">Re-center</span>}
           </button>
         </div>
     </div>
