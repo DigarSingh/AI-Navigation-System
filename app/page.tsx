@@ -8,7 +8,10 @@ import NavigationHUD from "@/components/NavigationHUD";
 import { CITY_COORDS, findNearestCity, isGpsLocation } from "@/lib/cities";
 import { bearing, canNavigateRoute, createRouteTracker, distanceMeters, smoothBearing } from "@/lib/navigation";
 import type { RouteProgress } from "@/lib/navigation";
+import { readTheme, SYSTEM_DARK_QUERY, THEME_STORAGE_KEY } from "@/lib/theme";
+import type { Theme } from "@/lib/theme";
 import {
+  ArrowRight,
   Compass,
   Sun,
   Moon,
@@ -72,9 +75,8 @@ function routeSteps(route: RouteData): RouteStep[] {
   }));
 }
 
-function applyThemeClass(theme: "light" | "dark") {
+function applyThemeClass(theme: Theme) {
   document.documentElement.classList.toggle("dark", theme === "dark");
-  document.body.classList.toggle("dark", theme === "dark");
 }
 
 export default function Home() {
@@ -83,7 +85,7 @@ export default function Home() {
   const [isAlternateSelected, setIsAlternateSelected] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [theme, setTheme] = useState<Theme>("light");
 
   // GPS real-time user location state
   const [userLocation, setUserLocation] = useState<[number, number] | null>(null);
@@ -93,7 +95,7 @@ export default function Home() {
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
 
   // Mobile drawer / sheet visibility toggle
-  const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(false);
+  const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(true);
 
   // Turn-by-Turn Live GPS Navigation Mode state
   const [isNavigating, setIsNavigating] = useState(false);
@@ -113,23 +115,32 @@ export default function Home() {
   const gpsRequestRef = useRef(0);
   const voiceEnabledRef = useRef(true);
   const routeRequestRef = useRef<AbortController | null>(null);
-  const touchStartYRef = useRef<number | null>(null);
+  const planningPanelRef = useRef<HTMLElement | null>(null);
+  const sessionThemeRef = useRef<Theme | null>(null);
 
   const steps = displayedRouteData ? routeSteps(displayedRouteData) : [];
   const isRoutePreview = Boolean(displayedRouteData && !canNavigateRoute(displayedRouteData));
 
   useEffect(() => {
-    const themeFrame = window.requestAnimationFrame(() => {
-      const savedTheme = localStorage.getItem("ai_nav_theme");
-      const systemPrefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-      const initialTheme = savedTheme === "dark" || savedTheme === "light"
-        ? savedTheme : systemPrefersDark ? "dark" : "light";
-      setTheme(initialTheme);
-      applyThemeClass(initialTheme);
-    });
+    const systemTheme = window.matchMedia(SYSTEM_DARK_QUERY);
+    const syncTheme = () => {
+      const nextTheme = sessionThemeRef.current ?? readTheme() ?? (systemTheme.matches ? "dark" : "light");
+      setTheme(nextTheme);
+      applyThemeClass(nextTheme);
+    };
+    const syncStoredTheme = (event: StorageEvent) => {
+      if (event.key !== THEME_STORAGE_KEY && event.key !== null) return;
+      sessionThemeRef.current = null;
+      syncTheme();
+    };
+    const themeFrame = window.requestAnimationFrame(syncTheme);
+    systemTheme.addEventListener("change", syncTheme);
+    window.addEventListener("storage", syncStoredTheme);
 
     return () => {
       window.cancelAnimationFrame(themeFrame);
+      systemTheme.removeEventListener("change", syncTheme);
+      window.removeEventListener("storage", syncStoredTheme);
       gpsRequestRef.current += 1;
       routeRequestRef.current?.abort();
       if (watchIdRef.current !== null) navigator.geolocation?.clearWatch(watchIdRef.current);
@@ -138,10 +149,15 @@ export default function Home() {
   }, []);
 
   const toggleTheme = () => {
-    const nextTheme = theme === "light" ? "dark" : "light";
+    const nextTheme = document.documentElement.classList.contains("dark") ? "light" : "dark";
+    sessionThemeRef.current = nextTheme;
     setTheme(nextTheme);
-    localStorage.setItem("ai_nav_theme", nextTheme);
     applyThemeClass(nextTheme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    } catch {
+      // Keep the theme for this session when storage is blocked.
+    }
   };
 
   // Web Speech API - Voice Guidance
@@ -426,147 +442,96 @@ export default function Home() {
     setIsAlternateSelected(false);
   };
 
-  // Swipe gesture handlers for mobile bottom sheet
-  const handleTouchStart = (e: React.TouchEvent) => {
-    touchStartYRef.current = e.touches[0].clientY;
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (touchStartYRef.current === null) return;
-    const touchEndY = e.changedTouches[0].clientY;
-    const deltaY = touchEndY - touchStartYRef.current;
-    touchStartYRef.current = null;
-
-    if (deltaY < -40) {
-      // Swiped UP -> expand bottom sheet
-      setIsMobilePanelOpen(true);
-    } else if (deltaY > 40) {
-      // Swiped DOWN -> collapse bottom sheet
-      setIsMobilePanelOpen(false);
-    }
-  };
+  const themeAction = theme === "light" ? "Dark" : "Light";
+  const routeStart = displayedRouteData?.path[0];
+  const routeEnd = displayedRouteData?.path.at(-1);
 
   return (
-    <div className={theme === "dark" ? "dark" : ""}>
-      <main className="h-screen h-[100dvh] w-screen flex flex-col overflow-hidden bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors font-sans relative">
-        {/* Ambient background glow orbs for glassmorphism reflections */}
-        <div className="absolute top-0 left-1/4 w-96 h-96 bg-blue-500/10 dark:bg-blue-600/15 rounded-full blur-3xl pointer-events-none -z-10" />
-        <div className="absolute bottom-10 right-1/4 w-96 h-96 bg-indigo-500/10 dark:bg-indigo-600/15 rounded-full blur-3xl pointer-events-none -z-10" />
-
-        {/* Top Floating Glass Header / Navbar - Hidden during live route navigation */}
-        {!isNavigating && (
-          <header className="h-14 sm:h-16 px-3 sm:px-6 flex items-center justify-between z-30 transition-all flex-shrink-0 glass-panel border-b border-white/50 dark:border-white/10 shadow-sm animate-in fade-in duration-200">
-            <div className="flex items-center gap-2.5 sm:gap-3">
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-blue-500/25">
-                <Compass className="w-5 h-5" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-black text-lg tracking-tight bg-gradient-to-r from-slate-900 to-slate-700 dark:from-white dark:to-slate-300 bg-clip-text text-transparent">
-                    NavIndia
-                  </span>
-                  <span className="hidden sm:inline-block text-[10px] font-bold px-2.5 py-0.5 rounded-full glass-card text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-900/60">
-                    NHAI Highway Network
-                  </span>
-                </div>
-              </div>
+    <main className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {!isNavigating && (
+        <header className="relative z-30 flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white pt-[var(--safe-area-top)] pl-[max(0.75rem,var(--safe-area-left))] pr-[max(0.75rem,var(--safe-area-right))] dark:border-slate-800 dark:bg-slate-950 lg:px-6">
+          <div className="flex h-14 min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-800 text-white dark:bg-emerald-300 dark:text-slate-950">
+              <Compass aria-hidden="true" className="h-5 w-5" />
             </div>
-
-            <div className="flex items-center gap-2 sm:gap-3">
-              {/* GPS live indicator badge - Click to detect device GPS */}
-              <button
-                type="button"
-                onClick={handleLocateMe}
-                disabled={locating}
-                className="hidden md:flex items-center gap-2 text-xs font-bold px-3 py-1.5 rounded-full glass-card hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border border-white/60 dark:border-white/10 shadow-xs transition cursor-pointer min-h-[36px]"
-                title="Detect automatically using device GPS"
-              >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    locating
-                      ? "bg-amber-500 animate-ping"
-                      : userLocation
-                      ? "bg-blue-500 animate-pulse"
-                      : "bg-emerald-500"
-                  }`}
-                />
-                <span>
-                  {locating
-                    ? "Acquiring GPS..."
-                    : userLocation
-                    ? "GPS Active"
-                    : "Detect Device GPS"}
-                </span>
-              </button>
-
-              {/* Dark / Light Mode Switcher */}
-              <button
-                type="button"
-                onClick={toggleTheme}
-                className="flex items-center gap-1.5 sm:gap-2 px-3 py-1.5 rounded-xl glass-card hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold transition shadow-xs border border-white/60 dark:border-white/10 min-h-[40px] touch-manipulation cursor-pointer"
-                title={`Switch to ${theme === "light" ? "Dark" : "Light"} mode`}
-                aria-label={`Switch to ${theme === "light" ? "Dark" : "Light"} mode`}
-              >
-                {theme === "light" ? (
-                  <>
-                    <Moon className="w-3.5 h-3.5 text-slate-700" />
-                    <span>Dark</span>
-                  </>
-                ) : (
-                  <>
-                    <Sun className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Light</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </header>
-        )}
-
-        {/* Main Application Canvas */}
-        <div className="flex-1 w-full h-full relative overflow-hidden">
-          {/* Full-Screen Map Canvas */}
-          <div className="absolute inset-0 z-0">
-            <MapView
-              routeData={displayedRouteData}
-              loading={loading}
-              theme={theme}
-              userLocation={userLocation}
-              onLocateMe={handleLocateMe}
-              locating={locating}
-              isNavigating={isNavigating}
-              isRoutePreview={isRoutePreview}
-              activeCarPosition={activeCarPosition}
-              carHeading={carHeading}
-              isMapFollowActive={isMapFollowActive}
-              onUserFollowChange={setIsMapFollowActive}
-            />
+            <span className="truncate text-lg font-bold tracking-tight">NavIndia</span>
           </div>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={`Switch to ${themeAction.toLowerCase()} mode`}
+            aria-label={`Switch to ${themeAction.toLowerCase()} mode`}
+            className="glass-input inline-flex min-h-11 shrink-0 items-center gap-2 rounded-xl px-3 text-sm font-semibold transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Moon aria-hidden="true" className="h-4 w-4 dark:hidden" />
+            <Sun aria-hidden="true" className="hidden h-4 w-4 text-amber-300 dark:block" />
+            <span className="dark:hidden">Dark</span>
+            <span className="hidden dark:inline">Light</span>
+          </button>
+        </header>
+      )}
 
-          {/* Desktop Permanent Floating Sidebar Card */}
-          {!isNavigating && (
-            <aside className="hidden sm:flex absolute z-20 top-4 left-4 bottom-4 w-[420px] flex-col glass-panel shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] rounded-3xl overflow-y-auto no-scrollbar border border-white/60 dark:border-white/10 transition-all">
-              <NavigationForm
-                onSubmit={handleFindRoute}
-                loading={loading}
-                externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
-                initialSource={formValues.source}
-                initialDestination={formValues.destination}
-                gpsSelectionVersion={gpsSelectionVersion}
-                externalGpsNotice={gpsNotice}
-                locating={locating}
-                onLocateMe={handleLocateMe}
-              />
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <div className="absolute inset-0">
+          <MapView
+            routeData={displayedRouteData}
+            loading={loading}
+            theme={theme}
+            userLocation={userLocation}
+            onLocateMe={handleLocateMe}
+            locating={locating}
+            isNavigating={isNavigating}
+            isRoutePreview={isRoutePreview}
+            activeCarPosition={activeCarPosition}
+            carHeading={carHeading}
+            isMapFollowActive={isMapFollowActive}
+            onUserFollowChange={setIsMapFollowActive}
+            planningPanelRef={planningPanelRef}
+          />
+        </div>
 
-              {error && (
-                <div className="mx-3 mb-2 p-3.5 rounded-2xl glass-card border border-red-300/80 dark:border-red-900/60 text-red-900 dark:text-red-200 text-xs shadow-sm">
-                  <p className="font-bold mb-1">Route Planning Notice</p>
-                  <p className="font-medium">{error}</p>
-                </div>
-              )}
+        {!isNavigating && (
+          <aside
+            ref={planningPanelRef}
+            aria-label="Route planner"
+            className="glass-panel absolute bottom-[max(0.5rem,var(--safe-area-bottom))] left-[max(0.5rem,var(--safe-area-left))] right-[max(0.5rem,var(--safe-area-right))] z-20 mx-auto flex max-h-[min(74%,34rem)] max-w-xl flex-col overflow-hidden rounded-2xl md:max-h-[min(70%,41rem)] md:max-w-2xl lg:top-4 lg:left-4 lg:right-auto lg:bottom-4 lg:mx-0 lg:w-[22rem] lg:max-h-none lg:max-w-none xl:w-[25rem]"
+          >
+            <section id="route-planner" className={`min-h-0 flex-col lg:flex ${isMobilePanelOpen ? "flex" : "hidden"}`}>
+              <div className="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3.5 dark:border-slate-700 sm:px-5">
+                <h1 className="text-base font-bold tracking-tight sm:text-lg">
+                  {displayedRouteData ? "Route details" : "Plan a route"}
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => setIsMobilePanelOpen(false)}
+                  aria-expanded="true"
+                  aria-controls="route-planner"
+                  className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-slate-800 lg:hidden"
+                >
+                  <MapIcon aria-hidden="true" className="h-4 w-4" />
+                  <span>View map</span>
+                  <ChevronDown aria-hidden="true" className="h-4 w-4" />
+                </button>
+              </div>
 
-              {displayedRouteData && optimalRouteData && (
-                <div className="flex-1">
+              <div className="min-h-0 overflow-y-auto overscroll-contain px-3.5 py-3 sm:px-5 sm:py-4">
+                <NavigationForm
+                  onSubmit={handleFindRoute}
+                  loading={loading}
+                  externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
+                  initialSource={formValues.source}
+                  initialDestination={formValues.destination}
+                  gpsSelectionVersion={gpsSelectionVersion}
+                  externalGpsNotice={gpsNotice}
+                  locating={locating}
+                  onLocateMe={handleLocateMe}
+                />
+                {error && (
+                  <p role="alert" className="mt-3 rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-medium text-red-900 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
+                    {error}
+                  </p>
+                )}
+                {displayedRouteData && optimalRouteData && (
                   <RouteDetails
                     routeData={displayedRouteData}
                     onSelectAlternateRoute={handleSelectAlternate}
@@ -574,186 +539,87 @@ export default function Home() {
                     isAlternateSelected={isAlternateSelected}
                     onStartNavigation={loading ? undefined : handleStartNavigation}
                   />
-                </div>
-              )}
-            </aside>
-          )}
+                )}
+              </div>
+            </section>
 
-          {/* Mobile View: 1. Initial State (No Route Yet) - Sleek Floating Input Card */}
-          {!isNavigating && !displayedRouteData && (
-            <div className="sm:hidden absolute top-2 left-2 right-2 z-20 max-h-[85vh] overflow-y-auto no-scrollbar animate-in fade-in duration-200">
-              <NavigationForm
-                onSubmit={handleFindRoute}
-                loading={loading}
-                externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
-                initialSource={formValues.source}
-                initialDestination={formValues.destination}
-                gpsSelectionVersion={gpsSelectionVersion}
-                externalGpsNotice={gpsNotice}
-                locating={locating}
-                onLocateMe={handleLocateMe}
-              />
-
-              {error && (
-                <div className="mx-2.5 p-3 rounded-2xl glass-card border border-red-300/80 dark:border-red-900/60 text-red-900 dark:text-red-200 text-xs shadow-sm">
-                  <p className="font-bold mb-1">Route Planning Notice</p>
-                  <p className="font-medium">{error}</p>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Mobile View: 2. Route Found - Polished Mobile Bottom Sheet (Collapsed Peek or Expanded) */}
-          {!isNavigating && displayedRouteData && optimalRouteData && (
-            <div className="sm:hidden">
-              {/* COLLAPSED BOTTOM PEEK SHEET */}
-              {!isMobilePanelOpen && (
-                <div
-                  onTouchStart={handleTouchStart}
-                  onTouchEnd={handleTouchEnd}
-                  className="absolute bottom-2 left-2 right-2 z-30 glass-panel rounded-2xl p-2.5 shadow-2xl border border-white/60 dark:border-white/10 animate-in slide-in-from-bottom-3 duration-200"
-                >
-                  {/* Touch Drag Handle */}
-                  <div
-                    onClick={() => setIsMobilePanelOpen(true)}
-                    className="w-12 h-1.5 rounded-full bg-slate-400/60 dark:bg-slate-500 mx-auto mb-2 cursor-pointer touch-manipulation"
-                    title="Swipe or tap to open details"
-                  />
-
-                  {/* Route Summary Row */}
-                  <div
-                    onClick={() => setIsMobilePanelOpen(true)}
-                    className="flex items-center justify-between gap-2 mb-2 px-1 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-xs font-bold truncate max-w-[110px] text-slate-900 dark:text-white">
-                        {displayedRouteData.path[0]}
-                      </span>
-                      <span className="text-slate-400 text-xs">➔</span>
-                      <span className="text-xs font-bold truncate max-w-[110px] text-slate-900 dark:text-white">
-                        {displayedRouteData.path[displayedRouteData.path.length - 1]}
-                      </span>
+            {!isMobilePanelOpen && (
+              displayedRouteData ? (
+                <div className="grid gap-3 p-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center md:px-4 lg:hidden">
+                  <div className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-1.5 text-sm font-bold">
+                      <span className="truncate" title={routeStart}>{routeStart}</span>
+                      <ArrowRight aria-hidden="true" className="h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400" />
+                      <span className="truncate" title={routeEnd}>{routeEnd}</span>
                     </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      <span className="text-xs font-black text-emerald-600 dark:text-emerald-400">
-                        {displayedRouteData.time}
-                      </span>
-                      <span className="text-[11px] font-semibold text-slate-500">
-                        &bull; {displayedRouteData.distance.toFixed(0)} km
-                      </span>
-                    </div>
+                    <p className="mt-0.5 text-xs font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+                      {displayedRouteData.distance.toFixed(1)} km · {displayedRouteData.time}
+                    </p>
                   </div>
-
-                  {/* Actions Row */}
-                  <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
                     <button
                       type="button"
                       onClick={handleStartNavigation}
                       disabled={loading}
-                      className="flex-1 py-3 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 active:from-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/30 touch-manipulation min-h-[46px]"
+                      className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-emerald-800 px-3 text-sm font-bold text-white hover:bg-emerald-900 disabled:opacity-60 dark:bg-emerald-300 dark:text-slate-950 dark:hover:bg-emerald-200"
                     >
-                      <Navigation className="w-4 h-4 fill-white" />
-                      <span>{isRoutePreview ? "Preview Route" : "Start Navigation"}</span>
+                      <Navigation aria-hidden="true" className="h-4 w-4 shrink-0" />
+                      {isRoutePreview ? "Preview Route" : "Start Navigation"}
                     </button>
                     <button
                       type="button"
                       onClick={() => setIsMobilePanelOpen(true)}
-                      className="py-3 px-3.5 rounded-xl glass-card hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs flex items-center gap-1 border border-white/60 dark:border-white/10 shadow-xs touch-manipulation min-h-[46px]"
+                      aria-expanded="false"
+                      aria-controls="route-planner"
+                      className="glass-input inline-flex min-h-11 items-center justify-center gap-1 rounded-xl px-3 text-sm font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
-                      <span>Details</span>
-                      <ChevronUp className="w-4 h-4 text-slate-500" />
+                      Details
+                      <ChevronUp aria-hidden="true" className="h-4 w-4" />
                     </button>
                   </div>
                 </div>
-              )}
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsMobilePanelOpen(true)}
+                  aria-expanded="false"
+                  aria-controls="route-planner"
+                  className="flex min-h-12 items-center justify-between gap-2 px-4 text-sm font-bold text-emerald-800 dark:text-emerald-300 lg:hidden"
+                >
+                  <span>Plan a route</span>
+                  <ChevronUp aria-hidden="true" className="h-5 w-5" />
+                </button>
+              )
+            )}
+          </aside>
+        )}
 
-              {/* EXPANDED FULL BOTTOM SHEET */}
-              <div
-                className={`absolute bottom-0 left-0 right-0 z-30 glass-panel rounded-t-3xl max-h-[82vh] h-[82vh] border-t border-white/70 dark:border-white/10 shadow-2xl flex-col transition-all duration-300 animate-in slide-in-from-bottom duration-250 ${isMobilePanelOpen ? "flex" : "hidden"}`}
-              >
-                  {/* Sheet Header with Drag Handle */}
-                  <div onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd} className="px-4 pt-2.5 pb-2 border-b border-white/40 dark:border-white/10 flex flex-col flex-shrink-0">
-                    <div
-                      onClick={() => setIsMobilePanelOpen(false)}
-                      className="w-12 h-1.5 rounded-full bg-slate-400/60 dark:bg-slate-500 mx-auto mb-2 cursor-pointer touch-manipulation"
-                    />
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                        Route Details &amp; Guidance
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setIsMobilePanelOpen(false)}
-                        className="flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 touch-manipulation min-h-[40px]"
-                      >
-                        <MapIcon className="w-3.5 h-3.5" />
-                        <span>View Map</span>
-                        <ChevronDown className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Sheet Scrollable Body */}
-                  <div className="flex-1 overflow-y-auto no-scrollbar pb-6">
-                    <NavigationForm
-                      onSubmit={handleFindRoute}
-                      loading={loading}
-                      externalSource={gpsSelectionVersion ? GPS_LOCATION : undefined}
-                      initialSource={formValues.source}
-                      initialDestination={formValues.destination}
-                      gpsSelectionVersion={gpsSelectionVersion}
-                      externalGpsNotice={gpsNotice}
-                      locating={locating}
-                      onLocateMe={handleLocateMe}
-                    />
-
-                    {error && (
-                      <div className="mx-3 my-2 p-3 rounded-2xl glass-card border border-red-300/80 dark:border-red-900/60 text-red-900 dark:text-red-200 text-xs shadow-sm">
-                        <p className="font-bold mb-1">Route Planning Notice</p>
-                        <p className="font-medium">{error}</p>
-                      </div>
-                    )}
-
-                    <RouteDetails
-                      routeData={displayedRouteData}
-                      onSelectAlternateRoute={handleSelectAlternate}
-                      onResetToOptimal={handleResetToOptimal}
-                      isAlternateSelected={isAlternateSelected}
-                      onStartNavigation={loading ? undefined : handleStartNavigation}
-                    />
-                  </div>
-              </div>
-            </div>
-          )}
-
-          {/* Google Maps Turn-by-Turn Navigation HUD Overlay */}
-          {isNavigating && displayedRouteData && (
-            <NavigationHUD
-              steps={steps}
-              currentStepIndex={currentStepIndex}
-              remainingDistanceKm={displayedRouteData.distance * (progress?.remainingFraction ?? 1)}
-              distanceToManeuverKm={progress?.stepIndex === currentStepIndex ? progress.distanceToManeuverKm : undefined}
-              remainingMinutes={displayedRouteData.predicted_hours === undefined ? undefined :
-                displayedRouteData.predicted_hours * 60 * (progress?.remainingFraction ?? 1)}
-              estimatedTime={displayedRouteData.time}
-              isRoutePreview={isRoutePreview}
-              isManeuverPreview={!!progress && progress.stepIndex !== currentStepIndex}
-              isOffRoute={isOffRoute}
-              arrived={progress?.arrived}
-              voiceEnabled={voiceEnabled}
-              currentSpeedKmh={currentSpeedKmh}
-              speedStatus={speedStatus}
-              gpsLost={gpsLost}
-              gpsAccuracyMeters={gpsAccuracy}
-              weakGps={(gpsAccuracy ?? 0) > MAX_GUIDANCE_ACCURACY_METERS}
-              onToggleVoice={handleToggleVoice}
-              onNextStep={() => showStep(currentStepIndex + 1)}
-              onPrevStep={() => showStep(currentStepIndex - 1)}
-              onExitNavigation={handleExitNavigation}
-            />
-          )}
-        </div>
-      </main>
-    </div>
+        {isNavigating && displayedRouteData && (
+          <NavigationHUD
+            steps={steps}
+            currentStepIndex={currentStepIndex}
+            remainingDistanceKm={displayedRouteData.distance * (progress?.remainingFraction ?? 1)}
+            distanceToManeuverKm={progress?.stepIndex === currentStepIndex ? progress.distanceToManeuverKm : undefined}
+            remainingMinutes={displayedRouteData.predicted_hours === undefined ? undefined :
+              displayedRouteData.predicted_hours * 60 * (progress?.remainingFraction ?? 1)}
+            estimatedTime={displayedRouteData.time}
+            isRoutePreview={isRoutePreview}
+            isManeuverPreview={!!progress && progress.stepIndex !== currentStepIndex}
+            isOffRoute={isOffRoute}
+            arrived={progress?.arrived}
+            voiceEnabled={voiceEnabled}
+            currentSpeedKmh={currentSpeedKmh}
+            speedStatus={speedStatus}
+            gpsLost={gpsLost}
+            gpsAccuracyMeters={gpsAccuracy}
+            weakGps={(gpsAccuracy ?? 0) > MAX_GUIDANCE_ACCURACY_METERS}
+            onToggleVoice={handleToggleVoice}
+            onNextStep={() => showStep(currentStepIndex + 1)}
+            onPrevStep={() => showStep(currentStepIndex - 1)}
+            onExitNavigation={handleExitNavigation}
+          />
+        )}
+      </div>
+    </main>
   );
 }

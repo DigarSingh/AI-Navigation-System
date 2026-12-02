@@ -7,7 +7,7 @@ npm ci
 npm run dev
 ```
 
-Open [NavIndia on localhost](http://localhost:3000). Select **Mumbai** and **Pune**, then click **Find Best Route**. With road directions available, click **Start Navigation** and grant location access. You can zoom with the map buttons, mouse wheel, or touch gestures while the vehicle is followed. Drag the map to pause follow, then use the bottom-right crosshair to re-center and resume it.
+Open [NavIndia on localhost](http://localhost:3000). Select **Mumbai** and **Pune**, then choose **Find route**. On phones and smaller tablets, **View map** collapses the planner and **Details** reopens it. With road directions available, choose **Start Navigation** and grant location access. Zoom with the map buttons, mouse wheel, or touch gestures. Drag the map to pause follow, then use the bottom-right crosshair to re-center and resume it.
 
 If the routing service is unavailable, the route remains available as an approximate highway preview. Set `OSRM_URL` in `.env.local` to use your own OSRM driving service.
 

@@ -143,56 +143,30 @@ export default function RouteDetails({
   const totalCost = fuelCost + tollCost;
 
   return (
-    <div className="p-3 sm:p-4 space-y-3.5 transition-colors">
-      {/* Route Headline Banner */}
-      <div className="glass-card rounded-2xl p-4 border border-white/60 dark:border-white/10 shadow-lg">
-        <div className="flex items-start justify-between gap-3">
-          <div className="space-y-1">
-            {/* Status Badge */}
-            <div className="flex items-center gap-2">
-              {isAlternateSelected ? (
-                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
-                  Alternate Route
-                </span>
-              ) : (
-                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/60 flex items-center gap-1.5 shadow-xs">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Fastest Route
-                </span>
-              )}
-              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                via National Highway
-              </span>
-            </div>
-
-            {/* Big Font Time & Big Font Distance */}
-            <div className="flex items-baseline gap-3 pt-1">
-              <span className="text-3xl font-black text-slate-900 dark:text-white tracking-tight">
-                {routeData.time}
-              </span>
-              <span className="text-2xl sm:text-3xl font-black text-blue-600 dark:text-blue-400 tracking-tight">
-                {routeData.distance.toFixed(1)}{" "}
-                <span className="text-base font-bold text-slate-500 dark:text-slate-400">
-                  km
-                </span>
-              </span>
-            </div>
-
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {routeData.path.length} route waypoints
-            </p>
+    <div className="mt-4 space-y-3.5">
+      <div className="glass-card rounded-xl p-3.5">
+        <dl className="grid grid-cols-2 gap-3">
+          <div className="min-w-0">
+            <dt className="text-xs font-semibold text-slate-600 dark:text-slate-300">Estimated time</dt>
+            <dd className="mt-1 text-xl font-bold leading-tight tracking-tight tabular-nums">{routeData.time}</dd>
           </div>
-
-          {isAlternateSelected && onResetToOptimal && (
-            <button
-              onClick={onResetToOptimal}
-              className="py-1 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition flex items-center gap-1 shadow-sm flex-shrink-0"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Optimal
-            </button>
-          )}
-        </div>
+          <div className="min-w-0">
+            <dt className="text-xs font-semibold text-slate-600 dark:text-slate-300">Distance</dt>
+            <dd className="mt-1 text-xl font-bold leading-tight tracking-tight tabular-nums text-emerald-800 dark:text-emerald-300">
+              {routeData.distance.toFixed(1)} <span className="text-sm">km</span>
+            </dd>
+          </div>
+        </dl>
+        {isAlternateSelected && onResetToOptimal && (
+          <button
+            type="button"
+            onClick={onResetToOptimal}
+            className="mt-2 inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-xs font-bold text-emerald-800 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-slate-800"
+          >
+            <CheckCircle2 aria-hidden="true" className="h-4 w-4" />
+            Use suggested route
+          </button>
+        )}
       </div>
 
       {/* Start Turn-by-Turn Navigation Action */}
@@ -201,9 +175,9 @@ export default function RouteDetails({
           <button
             type="button"
             onClick={onStartNavigation}
-            className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 active:from-emerald-800 active:to-teal-800 text-white font-black text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-xl shadow-emerald-600/30 hover:shadow-emerald-600/40 transition transform active:scale-[0.98]"
+            className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 text-sm font-bold text-white transition-colors hover:bg-emerald-900 dark:bg-emerald-300 dark:text-slate-950 dark:hover:bg-emerald-200"
           >
-            <Navigation className="w-5 h-5 fill-white" />
+            <Navigation aria-hidden="true" className="h-4 w-4" />
             <span>{hasLiveDirections ? "Start Navigation" : "Preview Route"}</span>
           </button>
           {!hasLiveDirections && (

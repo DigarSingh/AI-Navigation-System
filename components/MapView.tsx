@@ -1,7 +1,8 @@
 "use client";
 
 import "leaflet/dist/leaflet.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { RefObject } from "react";
 import type { Map as LeafletMap, Marker, Polyline } from "leaflet";
 import type { RouteData } from "@/app/page";
 import {
@@ -11,10 +12,9 @@ import {
   Map as MapIcon,
   Globe,
   Mountain,
-  ChevronDown,
-  ChevronUp,
   Minus,
   Plus,
+  X,
 } from "lucide-react";
 import { getRouteTollPlazas } from "@/lib/tolls";
 import { getRouteAmenities } from "@/lib/amenities";
@@ -25,6 +25,7 @@ interface MapViewProps {
   theme?: "light" | "dark";
   userLocation?: [number, number] | null;
   onLocateMe?: () => void;
+  planningPanelRef?: RefObject<HTMLElement | null>;
   locating?: boolean;
   isNavigating?: boolean;
   isRoutePreview?: boolean;
@@ -55,6 +56,11 @@ type Leaflet = typeof import("leaflet");
 const minZoom = 0;
 const maxZoom = 19;
 const navigationZoom = 17;
+const layerChoices = [
+  { type: "streets", name: "Default", Icon: MapIcon },
+  { type: "satellite", name: "Satellite", Icon: Globe },
+  { type: "terrain", name: "Terrain", Icon: Mountain },
+] as const;
 
 function routePopup(title: string, ...details: string[]) {
   const popup = document.createElement("div");
@@ -75,6 +81,7 @@ export default function MapView({
   theme = "light",
   userLocation = null,
   onLocateMe,
+  planningPanelRef,
   locating = false,
   isNavigating = false,
   isRoutePreview = false,
@@ -84,6 +91,9 @@ export default function MapView({
   onUserFollowChange,
 }: MapViewProps) {
   const mapRef = useRef<HTMLDivElement | null>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const layersButtonRef = useRef<HTMLButtonElement>(null);
+  const layersId = useId();
   const [leaflet, setLeaflet] = useState<{ L: Leaflet; map: LeafletMap } | null>(null);
   const [zoom, setZoom] = useState(5);
   const [mapType, setMapType] = useState<MapType>("streets");
@@ -92,7 +102,6 @@ export default function MapView({
   const [showFuel, setShowFuel] = useState(true);
   const [showCng, setShowCng] = useState(true);
   const [showEv, setShowEv] = useState(true);
-  const [isLegendCollapsed, setIsLegendCollapsed] = useState(false);
 
   const zoomingRef = useRef(false);
   const polylineRef = useRef<Polyline | null>(null);
@@ -139,7 +148,6 @@ export default function MapView({
 
       resizeObserver = new ResizeObserver(() => instance.invalidateSize());
       resizeObserver.observe(container);
-      setIsLegendCollapsed(window.matchMedia("(max-width: 639px)").matches);
       setLeaflet({ L, map: instance });
     });
 
@@ -149,6 +157,18 @@ export default function MapView({
       map?.remove();
     };
   }, []);
+
+  useEffect(() => {
+    if (!showMapTypeMenu) return;
+
+    const closeOutsideControls = (event: PointerEvent) => {
+      if (event.target instanceof Node && !controlsRef.current?.contains(event.target)) {
+        setShowMapTypeMenu(false);
+      }
+    };
+    document.addEventListener("pointerdown", closeOutsideControls);
+    return () => document.removeEventListener("pointerdown", closeOutsideControls);
+  }, [showMapTypeMenu]);
 
   useEffect(() => {
     if (!leaflet) return;
@@ -318,21 +338,53 @@ export default function MapView({
   useEffect(() => {
     if (!leaflet || isNavigating) return;
     const { L, map } = leaflet;
+    const container = map.getContainer();
+    const panel = planningPanelRef?.current;
+    let fittedWidth = 0;
+    let fittedHeight = 0;
+    let fittedPadding = 0;
+    const updateLayout = () => {
+      const { x: width, y: height } = map.getSize();
+      const desktop = width >= 1024;
+      const mapRect = container.getBoundingClientRect();
+      const panelRect = panel?.getBoundingClientRect();
+      const panelInset = !desktop && panelRect?.height ? Math.max(0, mapRect.bottom - panelRect.top) : 0;
+      container.style.setProperty("--map-attribution-offset", `${panelInset}px`);
 
-    if (roadPath?.length) {
-      map.invalidateSize();
-      const desktop = window.matchMedia("(min-width: 640px)").matches;
+      if (!roadPath?.length || width <= 0 || height <= 0) return;
+      if (fittedWidth && panelInset > height / 2) return;
+
+      const leftPadding = desktop && panelRect?.width ? Math.max(0, panelRect.right - mapRect.left) + 24 : 24;
+      const bottomPadding = desktop ? 40 : Math.min(panelInset + 20, Math.round(height * 0.48));
+      if (width === fittedWidth && height === fittedHeight && bottomPadding === fittedPadding) return;
+      fittedWidth = width;
+      fittedHeight = height;
+      fittedPadding = bottomPadding;
+
       map.fitBounds(L.latLngBounds(roadPath), {
-        // Account for the route sidebar on desktop and the bottom sheet on phones.
-        paddingTopLeft: [desktop ? 450 : 24, 40],
-        paddingBottomRight: [24, desktop ? 40 : 100],
+        paddingTopLeft: [leftPadding, desktop ? 32 : 68],
+        paddingBottomRight: [24, bottomPadding],
         maxZoom: 14,
         animate: false,
       });
-    } else if (userLocation) {
-      map.setView(userLocation, 11);
-    }
-  }, [leaflet, isNavigating, roadPath, userLocation]);
+    };
+
+    const panelObserver = new ResizeObserver(updateLayout);
+    if (panel) panelObserver.observe(panel);
+    map.on("resize", updateLayout);
+    updateLayout();
+    if (!roadPath?.length && userLocation) map.setView(userLocation, 11);
+    return () => {
+      panelObserver.disconnect();
+      map.off("resize", updateLayout);
+      container.style.removeProperty("--map-attribution-offset");
+    };
+  }, [leaflet, isNavigating, planningPanelRef, roadPath, userLocation]);
+
+  const closeLayers = () => {
+    setShowMapTypeMenu(false);
+    layersButtonRef.current?.focus();
+  };
 
   const toggleAllAmenities = () => {
     const show = !(showTolls || showFuel || showCng || showEv);
@@ -363,24 +415,12 @@ export default function MapView({
           zIndexOffset: 800,
         }).addTo(map);
 
-        tollMarker.bindPopup(`
-          <div style="font-family: sans-serif; padding: 3px; min-width: 175px;">
-            <div style="font-weight: 800; font-size: 13px; color: #b45309; display: flex; align-items: center; gap: 4px;">
-              <span>🟡</span> ${plaza.name}
-            </div>
-            <div style="font-size: 11px; color: #64748b; margin-top: 3px;">
-              Corridor: <strong>${plaza.highway}</strong>
-            </div>
-            ${
-              plaza.distanceFromStartKm
-                ? `<div style="font-size: 10px; color: #94a3b8; margin-top: 1px;">Route location: ~${plaza.distanceFromStartKm} km along highway</div>`
-                : ""
-            }
-            <div style="font-size: 11px; font-weight: 700; color: #0f172a; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px;">
-              Estimated FASTag fee: ₹${plaza.standardFeeInr}
-            </div>
-          </div>
-        `);
+        tollMarker.bindPopup(routePopup(
+          plaza.name,
+          plaza.highway,
+          ...(plaza.distanceFromStartKm == null ? [] : [`Approx. route position: ${plaza.distanceFromStartKm} km`]),
+          `Estimated FASTag fee: ₹${plaza.standardFeeInr}`,
+        ));
 
         markers.push(tollMarker);
       });
@@ -393,16 +433,13 @@ export default function MapView({
 
       let badgeHtml = "⛽";
       let badgeClass = "fuel-station-badge";
-      let headerColor = "#1d4ed8";
 
       if (amenity.type === "cng") {
         badgeHtml = "CNG";
         badgeClass = "cng-station-badge";
-        headerColor = "#15803d";
       } else if (amenity.type === "ev") {
         badgeHtml = "⚡";
         badgeClass = "ev-station-badge";
-        headerColor = "#6d28d9";
       }
 
       const icon = L.divIcon({
@@ -418,322 +455,206 @@ export default function MapView({
         zIndexOffset: 700,
       }).addTo(map);
 
-      amenityMarker.bindPopup(`
-        <div style="font-family: sans-serif; padding: 3px; min-width: 185px;">
-          <div style="font-weight: 800; font-size: 13px; color: ${headerColor}; display: flex; align-items: center; gap: 4px;">
-            <span>${amenity.type === "fuel" ? "⛽" : amenity.type === "cng" ? "🟢" : "⚡"}</span> ${amenity.name}
-          </div>
-          <div style="font-size: 11px; color: #64748b; margin-top: 2px;">
-            Approx. route position: ${amenity.distanceFromStartKm} km
-          </div>
-          <div style="font-size: 10px; color: #475569; margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 3px; line-height: 1.4;">
-            ${amenity.facilities.map((f) => `<div>• ${f}</div>`).join("")}
-          </div>
-        </div>
-      `);
+      amenityMarker.bindPopup(routePopup(
+        amenity.name,
+        `Approx. route position: ${amenity.distanceFromStartKm} km`,
+        ...amenity.facilities,
+      ));
 
       markers.push(amenityMarker);
     });
     return () => { markers.forEach((marker) => marker.remove()); };
   }, [leaflet, overlayData, showTolls, showFuel, showCng, showEv]);
 
+  const overlays = [
+    { label: "Estimated tolls", visible: showTolls, setVisible: setShowTolls, color: "bg-amber-500" },
+    { label: "Sample fuel stops", visible: showFuel, setVisible: setShowFuel, color: "bg-blue-600" },
+    { label: "Sample CNG stops", visible: showCng, setVisible: setShowCng, color: "bg-emerald-600" },
+    { label: "Sample EV stops", visible: showEv, setVisible: setShowEv, color: "bg-violet-600" },
+  ];
+  const controlButton = "h-11 min-w-11 shrink-0 flex items-center justify-center rounded-xl transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-500 disabled:opacity-40 touch-manipulation";
+  const controlColor = "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800";
+
   return (
-    <div className="relative w-full h-full bg-slate-100 dark:bg-slate-950 overflow-hidden">
-      {/* Loading Overlay */}
+    <div className={`relative h-full w-full overflow-hidden bg-slate-100 dark:bg-slate-950 ${isNavigating
+      ? "[&_.leaflet-bottom.leaflet-right]:bottom-[4.9rem]"
+      : "[&_.leaflet-bottom.leaflet-right]:bottom-[max(0px,calc(var(--map-attribution-offset,0px)_-_var(--safe-area-bottom,0px)))]"
+    }`}>
       {loading && (
-        <div className="absolute inset-0 bg-white/60 dark:bg-slate-900/60 backdrop-blur-md z-[1000] flex items-center justify-center">
-          <div className="glass-panel p-6 rounded-2xl flex flex-col items-center gap-3">
-            <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
-            <p className="text-sm font-bold text-gray-700 dark:text-gray-200">
-              Calculating fastest highway route...
-            </p>
+        <div role="status" className="absolute inset-0 z-[1001] flex items-center justify-center bg-white/45 dark:bg-slate-950/60">
+          <div className="glass-panel flex items-center gap-3 rounded-2xl px-5 py-4">
+            <Loader2 aria-hidden="true" className="h-5 w-5 animate-spin text-emerald-600 dark:text-emerald-400" />
+            <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Finding route…</span>
           </div>
         </div>
       )}
 
-      {/* Initial Map Prompt */}
-      {!routeData && !loading && (
-        <div className="absolute top-6 left-1/2 transform -translate-x-1/2 z-[1000] pointer-events-none max-w-md w-full px-4">
-          <div className="glass-panel rounded-2xl p-4 text-center pointer-events-auto">
-            <p className="text-sm font-bold text-gray-800 dark:text-gray-100 mb-1">
-              Select Route or Use Live Location
-            </p>
-            <p className="text-xs text-gray-600 dark:text-gray-300 mb-3">
-              Choose starting & destination cities across our 105-city Indian highway network.
-            </p>
-            <div className="glass-card rounded-xl p-2.5 text-left text-[11px] text-gray-600 dark:text-gray-400 space-y-1">
-              <p className="font-bold text-gray-700 dark:text-gray-200">Network Highlights:</p>
-              <p>• 105 Indian cities connected across 161 national highway corridors</p>
-              <p>• Sample fuel, CNG and EV stops along the route</p>
-              <p>• Estimated tolls for supported routes</p>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div ref={mapRef} className="w-full h-full" />
-
-      {/* Map Legend (Top-Right) with Interactive Show/Hide Toggles */}
       <div
-        className={`absolute ${
-          isNavigating
-            ? "top-36 max-h-[max(3.25rem,calc(100%_-_19rem))] overflow-y-auto sm:top-44 sm:max-h-[max(3.25rem,calc(100%_-_20.5rem))] xl:top-4 xl:max-h-none"
-            : "top-3 sm:top-4"
-        } right-3 sm:right-4 glass-panel rounded-2xl p-2.5 sm:p-3 z-[1000] text-xs max-w-[210px] sm:max-w-[245px] transition-all shadow-2xl`}
+        ref={mapRef}
+        role="region"
+        aria-label="Road map"
+        className="h-full w-full"
+      />
+
+      <div
+        ref={controlsRef}
+        role="group"
+        aria-label="Map controls"
+        onKeyDown={(event) => {
+          if (showMapTypeMenu && event.key === "Escape") {
+            event.stopPropagation();
+            closeLayers();
+          }
+        }}
+        className={`absolute right-[calc(0.75rem+var(--safe-area-right,0px))] z-[1000] ${isNavigating
+          ? "bottom-[calc(6rem+var(--safe-area-bottom,0px))]"
+          : "top-3 lg:top-auto lg:bottom-7"
+        }`}
       >
-        {/* Header with Minimize/Collapse Toggle */}
-        <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-slate-200/60 dark:border-slate-700/60">
-          <span className="font-bold text-gray-800 dark:text-gray-200 text-[11px] uppercase tracking-wider">
-            Map Legend
-          </span>
+        <div className="glass-panel flex items-center gap-0.5 rounded-2xl p-0.5 shadow-lg">
           <button
             type="button"
-            onClick={() => setIsLegendCollapsed(!isLegendCollapsed)}
-            className="p-1 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700/60 text-slate-500 transition"
-            title={isLegendCollapsed ? "Expand legend" : "Collapse legend"}
+            onClick={() => leaflet?.map.zoomOut(1, { animate: false })}
+            disabled={!leaflet || zoom <= minZoom}
+            aria-label="Zoom out"
+            title="Zoom out"
+            className={`${controlButton} ${controlColor}`}
           >
-            {isLegendCollapsed ? (
-              <ChevronDown className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronUp className="w-3.5 h-3.5" />
-            )}
+            <Minus aria-hidden="true" className="h-5 w-5" />
           </button>
-        </div>
-
-          {!isLegendCollapsed && (
-            <div className="space-y-1.5">
-                {userLocation && !isNavigating && (
-                  <div className="flex items-center gap-2 py-0.5">
-                    <div className="w-3 h-3 rounded-full bg-blue-600 ring-2 ring-white shadow-sm flex-shrink-0"></div>
-                    <span className="font-semibold text-blue-600 dark:text-blue-400">Your Location</span>
-                  </div>
-                )}
-                <div className="flex items-center gap-2 py-0.5">
-                  <div className="w-2.5 h-2.5 bg-green-500 rounded-full flex-shrink-0"></div>
-                  <span className="font-medium text-gray-700 dark:text-gray-300">Start Point</span>
-                </div>
-                <div className="flex items-center gap-2 py-0.5">
-                  <div className="w-2.5 h-2.5 bg-red-500 rounded-full flex-shrink-0"></div>
-                  <span className="font-medium text-gray-700 dark:text-gray-300">Destination</span>
-                </div>
-
-                {/* Highway Route */}
-                <div className="flex items-center gap-2 py-0.5">
-                  <div className="w-5 h-1.5 bg-blue-600 dark:bg-blue-400 rounded-full flex-shrink-0"></div>
-                  <span className="font-medium text-gray-700 dark:text-gray-300">
-                    {routeIsApproximate ? "Approximate Route" : "Highway Route"}
-                  </span>
-                </div>
-
-              {/* Interactive Amenities Toggle Section (Allows Hiding to reveal clean route) */}
-              {routeData && (
-                <div className="pt-2 border-t border-slate-200/60 dark:border-slate-700/60">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                      Route Overlays
-                    </span>
-                    <button
-                      type="button"
-                      onClick={toggleAllAmenities}
-                      className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline"
-                    >
-                      {showTolls || showFuel || showCng || showEv ? "Hide All" : "Show All"}
-                    </button>
-                  </div>
-
-                  {/* NHAI Toll Plaza Toggle */}
-                  <label className="flex items-center justify-between gap-2 p-1 rounded-lg hover:bg-slate-100/60 dark:hover:bg-slate-800/60 cursor-pointer select-none">
-                    <div className="flex items-center gap-2">
-                      <div className="w-4 h-4 rounded-full bg-amber-500 text-white text-[10px] font-black flex items-center justify-center flex-shrink-0 shadow-sm">
-                        ₹
-                      </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">Estimated Toll</span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={showTolls}
-                      onChange={(e) => setShowTolls(e.target.checked)}
-                      className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer accent-blue-600"
-                    />
-                  </label>
-
-                  {/* Fuel Station Toggle */}
-                  <label className="flex items-center justify-between gap-2 p-1 rounded-lg hover:bg-slate-100/60 dark:hover:bg-slate-800/60 cursor-pointer select-none">
-                    <div className="flex items-center gap-2">
-                      <div className="w-4 h-4 rounded-full bg-blue-600 text-white text-[9px] flex items-center justify-center flex-shrink-0 shadow-sm">
-                        ⛽
-                      </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">Sample Fuel Stops</span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={showFuel}
-                      onChange={(e) => setShowFuel(e.target.checked)}
-                      className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer accent-blue-600"
-                    />
-                  </label>
-
-                  {/* Gas Station (CNG) Toggle */}
-                  <label className="flex items-center justify-between gap-2 p-1 rounded-lg hover:bg-slate-100/60 dark:hover:bg-slate-800/60 cursor-pointer select-none">
-                    <div className="flex items-center gap-2">
-                      <div className="w-4 h-4 rounded-full bg-emerald-600 text-white text-[7.5px] font-black flex items-center justify-center flex-shrink-0 shadow-sm">
-                        CNG
-                      </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">Sample CNG Stops</span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={showCng}
-                      onChange={(e) => setShowCng(e.target.checked)}
-                      className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer accent-blue-600"
-                    />
-                  </label>
-
-                  {/* EV Fast Charger Toggle */}
-                  <label className="flex items-center justify-between gap-2 p-1 rounded-lg hover:bg-slate-100/60 dark:hover:bg-slate-800/60 cursor-pointer select-none">
-                    <div className="flex items-center gap-2">
-                      <div className="w-4 h-4 rounded-full bg-purple-600 text-white text-[9px] flex items-center justify-center flex-shrink-0 shadow-sm">
-                        ⚡
-                      </div>
-                      <span className="text-gray-700 dark:text-gray-300 font-medium">Sample EV Stops</span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={showEv}
-                      onChange={(e) => setShowEv(e.target.checked)}
-                      className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer accent-blue-600"
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-      {/* Floating map controls above the navigation status bar. */}
-      <div
-        className={`absolute ${
-          isNavigating
-            ? "bottom-24 flex-row items-center"
-            : routeData
-            ? "bottom-28 sm:bottom-6 flex-col items-end"
-            : "bottom-6 flex-col items-end"
-        } right-3 sm:right-4 z-[1000] flex gap-2.5 sm:gap-3 pointer-events-auto`}
-      >
-          <div className="glass-panel flex rounded-2xl overflow-hidden">
-            <button
-              type="button"
-              onClick={() => leaflet?.map.zoomOut(1, { animate: false })}
-              disabled={!leaflet || zoom <= minZoom}
-              aria-label="Zoom out"
-              title="Zoom out"
-              className="w-12 h-12 flex items-center justify-center border-r border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:-outline-offset-2 touch-manipulation"
-            >
-              <Minus className="w-5 h-5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => leaflet?.map.zoomIn(1, { animate: false })}
-              disabled={!leaflet || zoom >= maxZoom}
-              aria-label="Zoom in"
-              title="Zoom in"
-              className="w-12 h-12 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:-outline-offset-2 touch-manipulation"
-            >
-              <Plus className="w-5 h-5" />
-            </button>
-          </div>
-          {/* Map Type (Layers) Quick Selector Button */}
-          <div className="relative">
-            {showMapTypeMenu && (
-              <div className={`absolute ${isNavigating ? "bottom-14 -right-14" : "bottom-0 right-14"} glass-panel rounded-2xl p-2.5 shadow-2xl flex items-center gap-2 border border-white/60 dark:border-white/10 z-[1001] animate-in fade-in slide-in-from-right-4 duration-200 whitespace-nowrap`}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMapType("streets");
-                    setShowMapTypeMenu(false);
-                  }}
-                  className={`flex flex-col items-center gap-1.5 p-2 rounded-xl text-[11px] font-bold transition ${
-                    mapType === "streets"
-                      ? "bg-blue-600 text-white shadow-md ring-2 ring-blue-400"
-                      : "hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
-                  }`}
-                >
-                  <div className="w-12 h-10 rounded-lg overflow-hidden border border-slate-300 dark:border-slate-700 flex items-center justify-center bg-slate-200 dark:bg-slate-700">
-                    <MapIcon className="w-5 h-5 text-blue-500" />
-                  </div>
-                  <span>Default</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMapType("satellite");
-                    setShowMapTypeMenu(false);
-                  }}
-                  className={`flex flex-col items-center gap-1.5 p-2 rounded-xl text-[11px] font-bold transition ${
-                    mapType === "satellite"
-                      ? "bg-blue-600 text-white shadow-md ring-2 ring-blue-400"
-                      : "hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
-                  }`}
-                >
-                  <div className="w-12 h-10 rounded-lg overflow-hidden border border-slate-300 dark:border-slate-700 flex items-center justify-center bg-emerald-950 text-emerald-300">
-                    <Globe className="w-5 h-5" />
-                  </div>
-                  <span>Satellite</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMapType("terrain");
-                    setShowMapTypeMenu(false);
-                  }}
-                  className={`flex flex-col items-center gap-1.5 p-2 rounded-xl text-[11px] font-bold transition ${
-                    mapType === "terrain"
-                      ? "bg-blue-600 text-white shadow-md ring-2 ring-blue-400"
-                      : "hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
-                  }`}
-                >
-                  <div className="w-12 h-10 rounded-lg overflow-hidden border border-slate-300 dark:border-slate-700 flex items-center justify-center bg-amber-950 text-amber-300">
-                    <Mountain className="w-5 h-5" />
-                  </div>
-                  <span>Terrain</span>
-                </button>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setShowMapTypeMenu(!showMapTypeMenu)}
-              aria-label="Change map view"
-              aria-expanded={showMapTypeMenu}
-              className="w-12 h-12 rounded-2xl glass-panel hover:bg-white dark:hover:bg-slate-800 text-gray-700 dark:text-gray-200 shadow-2xl flex items-center justify-center transition transform active:scale-95 border border-white/60 dark:border-white/10 group"
-              title="Change Map View (Default, Satellite, Terrain)"
-            >
-              <Layers className="w-5 h-5 text-blue-600 dark:text-blue-400 group-hover:rotate-12 transition-transform" />
-            </button>
-          </div>
-
+          <button
+            type="button"
+            onClick={() => leaflet?.map.zoomIn(1, { animate: false })}
+            disabled={!leaflet || zoom >= maxZoom}
+            aria-label="Zoom in"
+            title="Zoom in"
+            className={`${controlButton} ${controlColor}`}
+          >
+            <Plus aria-hidden="true" className="h-5 w-5" />
+          </button>
+          <button
+            ref={layersButtonRef}
+            type="button"
+            onClick={() => setShowMapTypeMenu((open) => !open)}
+            aria-label="Change map view"
+            aria-expanded={showMapTypeMenu}
+            aria-controls={showMapTypeMenu ? layersId : undefined}
+            title="Map layers and route overlays"
+            className={`${controlButton} ${showMapTypeMenu ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300" : controlColor}`}
+          >
+            <Layers aria-hidden="true" className="h-5 w-5" />
+          </button>
           <button
             type="button"
             onClick={handleCenterOnUser}
             disabled={isNavigating ? !leaflet || !activeCarPosition : locating}
-            className={`h-12 shrink-0 rounded-2xl shadow-2xl flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 touch-manipulation focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 ${
-              needsRecenter
-                ? "w-12 md:w-auto md:px-3 bg-slate-900 text-white hover:bg-slate-800 border border-emerald-400/60"
-                : "w-12 glass-panel hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            className={`${controlButton} gap-1.5 ${needsRecenter
+              ? "bg-emerald-700 text-white hover:bg-emerald-800 dark:bg-emerald-400 dark:text-emerald-950 dark:hover:bg-emerald-300 md:px-3"
+              : controlColor
             }`}
             title={centerLabel}
             aria-label={centerLabel}
           >
             {locating && !isNavigating ? (
-              <Loader2 className="w-5 h-5 text-blue-600 dark:text-blue-400 animate-spin" />
+              <Loader2 aria-hidden="true" className="h-5 w-5 animate-spin" />
             ) : (
-              <LocateFixed aria-hidden="true" className={`w-5 h-5 ${needsRecenter ? "text-emerald-300" : isNavigating || userLocation ? "text-blue-600 dark:text-blue-400" : ""}`} />
+              <LocateFixed aria-hidden="true" className="h-5 w-5" />
             )}
-            {needsRecenter && <span className="hidden md:inline text-xs font-bold whitespace-nowrap">Re-center</span>}
+            {needsRecenter && <span className="hidden whitespace-nowrap text-xs font-bold md:inline">Re-center</span>}
           </button>
         </div>
+
+        {showMapTypeMenu && (
+          <section
+            id={layersId}
+            aria-label="Map layers"
+            className={`glass-panel absolute right-0 w-[min(17rem,calc(100vw_-_1.5rem))] overflow-y-auto overscroll-contain rounded-2xl px-3 pb-3 shadow-xl ${isNavigating
+              ? "bottom-full mb-2 max-h-[max(4.5rem,calc(100dvh_-_17rem_-_var(--safe-area-top,0px)_-_var(--safe-area-bottom,0px)))]"
+              : "top-full mt-2 max-h-[calc(100dvh_-_8rem)] lg:bottom-full lg:top-auto lg:mb-2 lg:mt-0"
+            }`}
+          >
+            <div className="flex min-h-11 items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Map layers</h2>
+              <button
+                type="button"
+                onClick={closeLayers}
+                aria-label="Close map layers"
+                className={`${controlButton} ${controlColor}`}
+              >
+                <X aria-hidden="true" className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {layerChoices.map(({ type, name, Icon }) => (
+                <button
+                  key={type}
+                  type="button"
+                  aria-pressed={mapType === type}
+                  onClick={() => {
+                    setMapType(type);
+                    closeLayers();
+                  }}
+                  className={`flex min-h-14 flex-col items-center justify-center gap-1.5 rounded-xl border px-1.5 py-2 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-500 ${mapType === type
+                    ? "border-emerald-600/40 bg-emerald-50 text-emerald-800 dark:border-emerald-400/40 dark:bg-emerald-950 dark:text-emerald-300"
+                    : "border-slate-200 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  <Icon aria-hidden="true" className="h-4 w-4" />
+                  {name}
+                </button>
+              ))}
+            </div>
+
+            {(routeData || userLocation) && (
+              <div className="mt-3 border-t border-slate-200 pt-3 dark:border-slate-700">
+                <h3 className="mb-2 text-xs font-semibold text-slate-900 dark:text-slate-100">Map legend</h3>
+                <ul className="grid grid-cols-2 gap-x-2 gap-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  {routeData && (
+                    <>
+                      <li className="flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-emerald-500" />Start</li>
+                      <li className="flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-red-500" />Destination</li>
+                      <li className="col-span-2 flex items-center gap-2">
+                        <span className="h-1 w-4 rounded-full" style={{ background: routeColor }} />
+                        {routeIsApproximate ? "Approximate route" : "Highway route"}
+                      </li>
+                    </>
+                  )}
+                  {userLocation && !isNavigating && (
+                    <li className="col-span-2 flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-blue-500" />Your location</li>
+                  )}
+                </ul>
+              </div>
+            )}
+
+            {routeData && (
+              <div className="mt-3 border-t border-slate-200 dark:border-slate-700">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Route overlays</h3>
+                  <button
+                    type="button"
+                    onClick={toggleAllAmenities}
+                    className="min-h-11 rounded-md px-1.5 text-xs font-semibold text-emerald-700 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-500 dark:text-emerald-300"
+                  >
+                    {overlays.some(({ visible }) => visible) ? "Hide all" : "Show all"}
+                  </button>
+                </div>
+                {overlays.map(({ label, visible, setVisible, color }) => (
+                  <label key={label} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800">
+                    <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${color}`} />
+                    <span className="flex-1">{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={visible}
+                      onChange={(event) => setVisible(event.target.checked)}
+                      className="h-4 w-4 accent-emerald-700 dark:accent-emerald-400"
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+      </div>
     </div>
   );
 }
