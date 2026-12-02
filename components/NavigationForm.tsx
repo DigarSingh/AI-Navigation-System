@@ -418,7 +418,7 @@ export default function NavigationForm({
           </p>
         </div>
 
-        <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain pb-1">
+        <div className="flex flex-wrap gap-1.5">
           {popularLocations.map((city) => (
             <button
               key={city}

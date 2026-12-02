@@ -451,7 +451,7 @@ export default function Home() {
       {!isNavigating && (
         <header className="relative z-30 flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white pt-[var(--safe-area-top)] pl-[max(0.75rem,var(--safe-area-left))] pr-[max(0.75rem,var(--safe-area-right))] dark:border-slate-800 dark:bg-slate-950 lg:px-6">
           <div className="flex h-14 min-w-0 items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-800 text-white dark:bg-emerald-300 dark:text-slate-950">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-700 text-white dark:bg-blue-400 dark:text-slate-950">
               <Compass aria-hidden="true" className="h-5 w-5" />
             </div>
             <span className="truncate text-lg font-bold tracking-tight">NavIndia</span>
