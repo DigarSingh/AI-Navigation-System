@@ -397,4 +397,46 @@ def test_gps_alternatives_preserve_the_exact_endpoint_and_use_their_own_steps(cl
         assert [step["location"] for step in alternative["steps"]] == alternative["coordinates"]
 
 
+@pytest.mark.parametrize("use_legacy_origin", [False, True])
+def test_reroute_retains_distinct_gps_endpoints_in_the_same_city(client, monkeypatch, use_legacy_origin):
+    origin = [28.61, 77.21]
+    destination = [28.59, 77.23]
+    road_requests = []
+
+    def capture_road_request(coordinates):
+        road_requests.append(coordinates)
+        return None
+
+    monkeypatch.setattr(app, "get_osrm_route", capture_road_request)
+    response = client.post("/predict", json={
+        "source": "Your Location",
+        "destination": "Your Location",
+        "user_coord" if use_legacy_origin else "source_coord": origin,
+        "destination_coord": destination,
+    })
+
+    assert response.status_code == 200
+    route = response.get_json()
+    assert route["source"] == route["destination"] == "Delhi"
+    assert route["coordinates"][0] == origin
+    assert route["coordinates"][-1] == destination
+    assert road_requests == [[origin, destination]]
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"destination_coord": [28.61, 77.21]},
+    {"destination_coord": [28.61, 181]},
+])
+def test_reroute_rejects_invalid_or_identical_gps_endpoints(client, extra):
+    response = client.post("/predict", json={
+        "source": "Your Location",
+        "destination": "GPS",
+        "user_coord": [28.61, 77.21],
+        **extra,
+    })
+
+    assert response.status_code == 400
+
+
 

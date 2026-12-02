@@ -12,6 +12,7 @@ import {
   SkipBack,
   X,
   AlertTriangle,
+  Loader2,
   Pause,
 } from "lucide-react";
 import type { RouteStep } from "@/app/page";
@@ -30,6 +31,7 @@ interface NavigationHUDProps {
   isRoutePreview?: boolean;
   isManeuverPreview?: boolean;
   isOffRoute?: boolean;
+  reroutingStatus?: "idle" | "requesting" | "failed";
   arrived?: boolean;
   distanceToManeuverKm?: number;
   remainingMinutes?: number;
@@ -40,6 +42,12 @@ interface NavigationHUDProps {
 }
 
 const controlClass = "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:opacity-40 touch-manipulation dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 dark:focus-visible:outline-emerald-300";
+
+const reroutingMessages = {
+  idle: "Checking your position before rerouting.",
+  requesting: "Finding a new route…",
+  failed: "Couldn’t find a new route. Return to the highlighted road if possible.",
+};
 
 function ManeuverIcon({ step, className }: { step: RouteStep; className: string }) {
   const modifier = step.modifier?.toLowerCase() ?? "";
@@ -71,6 +79,7 @@ export default function NavigationHUD({
   isRoutePreview = false,
   isManeuverPreview = false,
   isOffRoute = false,
+  reroutingStatus = "idle",
   arrived = false,
   distanceToManeuverKm,
   remainingMinutes,
@@ -80,11 +89,12 @@ export default function NavigationHUD({
   onExitNavigation,
 }: NavigationHUDProps) {
   const [clock, setClock] = useState(Date.now);
+  const showRerouting = isOffRoute && !isRoutePreview && !arrived && !gpsLost && gpsAccuracyMeters != null && !weakGps;
   const pauseNotice = isRoutePreview || arrived ? null
     : gpsLost ? "GPS signal unavailable."
     : gpsAccuracyMeters == null ? "Waiting for a GPS fix."
     : weakGps ? `Low GPS accuracy (±${Math.round(gpsAccuracyMeters)} m).`
-    : isOffRoute ? "Off route. Return to the highlighted road to resume guidance."
+    : showRerouting ? reroutingMessages[reroutingStatus]
     : null;
   const guidancePaused = pauseNotice !== null;
   const showArrivalTime = !isRoutePreview && !guidancePaused && !arrived && remainingMinutes !== undefined;
@@ -114,6 +124,7 @@ export default function NavigationHUD({
     : null;
 
   const guidanceTitle = arrived ? "Arrived"
+    : showRerouting ? "Off route"
     : guidancePaused ? "Guidance paused"
     : isRoutePreview ? "Route preview"
     : isManeuverPreview ? "Maneuver preview"
@@ -130,7 +141,11 @@ export default function NavigationHUD({
           <div className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl sm:h-12 sm:w-12 ${guidancePaused
             ? "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300"
             : "bg-emerald-700 text-white dark:bg-emerald-300 dark:text-emerald-950"}`}>
-            {guidancePaused ? <Pause aria-hidden="true" className="h-6 w-6" /> : <ManeuverIcon step={currentStep} className="h-7 w-7" />}
+            {showRerouting && reroutingStatus === "requesting"
+              ? <Loader2 aria-hidden="true" className="h-6 w-6 motion-safe:animate-spin" />
+              : guidancePaused
+              ? <Pause aria-hidden="true" className="h-6 w-6" />
+              : <ManeuverIcon step={currentStep} className="h-7 w-7" />}
           </div>
 
           <div className="min-w-0 flex-1">

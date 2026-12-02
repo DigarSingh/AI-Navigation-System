@@ -661,8 +661,8 @@ def plan_path(G: nx.Graph, city_path: List[str], origin_coord=None, destination_
     osrm = None
     if enrich:
         # Route from the exact GPS endpoint without a detour through its nearest city center.
-        road_path = path.copy() if len(city_path) == 1 else city_path.copy()
-        road_coords = coordinates.copy() if len(city_path) == 1 else get_path_coordinates(G, city_path)
+        road_path = [path[0], path[-1]] if len(city_path) == 1 else city_path.copy()
+        road_coords = [coordinates[0], coordinates[-1]] if len(city_path) == 1 else get_path_coordinates(G, city_path)
         if origin_coord is not None:
             road_path[0] = "Your Location"
             road_coords[0] = origin_coord
@@ -762,23 +762,25 @@ def predict_route():
     destination_in = destination_in.strip()
     is_gps_origin = source_in.lower() in GPS_LOCATIONS
     is_gps_destination = destination_in.lower() in GPS_LOCATIONS
-    if source_in.lower() == destination_in.lower() or (is_gps_origin and is_gps_destination):
+    if not is_gps_origin and not is_gps_destination and source_in.lower() == destination_in.lower():
         return jsonify({"error": "Source and destination cannot be the same"}), 400
 
+    for coordinate_key, requires_gps in (("source_coord", is_gps_origin), ("destination_coord", is_gps_destination)):
+        if coordinate_key in data and (not requires_gps or not is_coordinate(data[coordinate_key])):
+            return jsonify({"error": "Endpoint coordinates require a matching GPS endpoint and valid coordinates"}), 400
+
     user_coord = data.get("user_coord")
-    if ("user_coord" in data or is_gps_origin or is_gps_destination) and not is_coordinate(user_coord):
+    origin_coord = data.get("source_coord", user_coord) if is_gps_origin else None
+    destination_coord = data.get("destination_coord", user_coord) if is_gps_destination else None
+    if (("user_coord" in data and not is_coordinate(user_coord)) or
+            (is_gps_origin and not is_coordinate(origin_coord)) or
+            (is_gps_destination and not is_coordinate(destination_coord))):
         return jsonify({"error": "A valid GPS location is required"}), 400
 
-    origin_coord = user_coord if is_gps_origin else None
-    destination_coord = user_coord if is_gps_destination else None
-    source = CITY_LOOKUP.get(source_in.lower())
-    destination = CITY_LOOKUP.get(destination_in.lower())
-    if user_coord is not None and (is_gps_origin or is_gps_destination):
-        nearest = min(CITY_COORDS, key=lambda city: haversine_distance(user_coord, CITY_COORDS[city]))
-        if is_gps_origin:
-            source = nearest
-        else:
-            destination = nearest
+    source = (min(CITY_COORDS, key=lambda city: haversine_distance(origin_coord, CITY_COORDS[city]))
+              if origin_coord is not None else CITY_LOOKUP.get(source_in.lower()))
+    destination = (min(CITY_COORDS, key=lambda city: haversine_distance(destination_coord, CITY_COORDS[city]))
+                   if destination_coord is not None else CITY_LOOKUP.get(destination_in.lower()))
 
     if source not in road_network:
         return jsonify({"error": f"Source city '{source_in}' not found in network"}), 404

@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { isCoordinate, isGpsLocation } from "@/lib/cities";
 import { computeDijkstraRoute, RouteInputError } from "@/lib/dijkstra";
 
+type Coordinate = [number, number];
+
+function sameCoordinate([latA, lonA]: Coordinate, [latB, lonB]: Coordinate) {
+  return latA === latB && lonA === lonB;
+}
+
 function isRoutePlan(data: unknown): boolean {
   if (!data || typeof data !== "object") return false;
 
@@ -23,7 +29,7 @@ function isRoutePlan(data: unknown): boolean {
     });
 }
 
-function isRoutePayload(data: unknown): boolean {
+function isRoutePayload(data: unknown): data is { coordinates: Coordinate[] } {
   if (!isRoutePlan(data)) return false;
 
   const route = data as Record<string, unknown>;
@@ -42,21 +48,33 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid request body: object required" }, { status: 400 });
   }
 
-  const { source, destination, userCoord } = body as Record<string, unknown>;
+  const { source, destination, userCoord, sourceCoord, destinationCoord } = body as Record<string, unknown>;
   if (typeof source !== "string" || typeof destination !== "string" || !source.trim() || !destination.trim()) {
     return NextResponse.json({ error: "Source and destination must be non-empty strings" }, { status: 400 });
   }
 
   const originIsGps = isGpsLocation(source);
   const destinationIsGps = isGpsLocation(destination);
-  if (source.trim().toLowerCase() === destination.trim().toLowerCase() || (originIsGps && destinationIsGps)) {
+  if (!originIsGps && !destinationIsGps && source.trim().toLowerCase() === destination.trim().toLowerCase()) {
     return NextResponse.json({ error: "Source and destination cannot be the same" }, { status: 400 });
   }
 
-  if ((userCoord !== undefined || originIsGps || destinationIsGps) && !isCoordinate(userCoord)) {
+  if ((sourceCoord !== undefined && (!originIsGps || !isCoordinate(sourceCoord))) ||
+      (destinationCoord !== undefined && (!destinationIsGps || !isCoordinate(destinationCoord)))) {
+    return NextResponse.json({ error: "Endpoint coordinates require a matching GPS endpoint and valid coordinates" }, { status: 400 });
+  }
+
+  const origin = originIsGps ? sourceCoord ?? userCoord : undefined;
+  const target = destinationIsGps ? destinationCoord ?? userCoord : undefined;
+  if ((userCoord !== undefined && !isCoordinate(userCoord)) ||
+      (originIsGps && !isCoordinate(origin)) || (destinationIsGps && !isCoordinate(target))) {
     return NextResponse.json({ error: "A valid GPS location is required" }, { status: 400 });
   }
-  const coordinate = isCoordinate(userCoord) ? userCoord : undefined;
+  const originPoint = isCoordinate(origin) ? origin : undefined;
+  const targetPoint = isCoordinate(target) ? target : undefined;
+  if (originPoint && targetPoint && sameCoordinate(originPoint, targetPoint)) {
+    return NextResponse.json({ error: "Source and destination cannot be the same" }, { status: 400 });
+  }
 
   const flaskUrl = process.env.FLASK_API_URL?.trim() ||
     (process.env.NODE_ENV === "development" ? "http://127.0.0.1:5000" : undefined);
@@ -66,13 +84,24 @@ export async function POST(request: NextRequest) {
       const response = await fetch(`${flaskUrl.replace(/\/+$/, "")}/predict`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: source.trim(), destination: destination.trim(), user_coord: coordinate }),
+        body: JSON.stringify({
+          source: source.trim(),
+          destination: destination.trim(),
+          // Older Flask deployments still handle a single GPS endpoint via user_coord.
+          user_coord: originPoint ?? targetPoint ?? userCoord,
+          source_coord: sourceCoord,
+          destination_coord: destinationCoord,
+        }),
         cache: "no-store",
         signal: AbortSignal.timeout(5000),
       });
       if (response.ok) {
         const data: unknown = await response.json();
-        if (isRoutePayload(data)) return NextResponse.json(data);
+        if (isRoutePayload(data) &&
+            (!originPoint || sameCoordinate(originPoint, data.coordinates[0])) &&
+            (!targetPoint || sameCoordinate(targetPoint, data.coordinates[data.coordinates.length - 1]))) {
+          return NextResponse.json(data);
+        }
       }
     } catch {
       // Continue with the built-in router if Flask is unavailable.
@@ -80,7 +109,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const route = await computeDijkstraRoute(source, destination, coordinate);
+    const route = await computeDijkstraRoute(source, destination, originPoint, targetPoint);
     return NextResponse.json(route);
   } catch (error) {
     if (error instanceof RouteInputError) {

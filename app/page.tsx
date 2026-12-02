@@ -5,9 +5,10 @@ import NavigationForm from "@/components/NavigationForm";
 import MapView from "@/components/MapView";
 import RouteDetails from "@/components/RouteDetails";
 import NavigationHUD from "@/components/NavigationHUD";
-import { CITY_COORDS, findNearestCity, isGpsLocation } from "@/lib/cities";
+import { CITY_COORDS, findNearestCity, isCoordinate, isGpsLocation } from "@/lib/cities";
 import { bearing, canNavigateRoute, createRouteTracker, distanceMeters, smoothBearing } from "@/lib/navigation";
 import type { RouteProgress } from "@/lib/navigation";
+import { createOffRouteConfirmation } from "@/lib/rerouting";
 import { readTheme, SYSTEM_DARK_QUERY, THEME_STORAGE_KEY } from "@/lib/theme";
 import type { Theme } from "@/lib/theme";
 import {
@@ -63,6 +64,27 @@ export interface RouteData {
 
 const GPS_LOCATION = "Your Location";
 const MAX_GUIDANCE_ACCURACY_METERS = 60;
+const MAX_REROUTE_FIX_AGE_MS = 10000;
+const REROUTE_TIMEOUT_MS = 12000;
+const REROUTE_COOLDOWN_MS = 8000;
+const REROUTE_RETRY_MS = 30000;
+
+type Coordinate = [number, number];
+type RouteRequest = { source: string; destination: string; userCoord?: Coordinate; destinationCoord?: Coordinate };
+
+async function requestRoute(body: RouteRequest, signal: AbortSignal): Promise<RouteData> {
+  const response = await fetch("/api/shortest-path", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.path?.length || !data?.coordinates?.length) {
+    throw new Error(data?.error || "The route service could not return a route. Try again.");
+  }
+  return data;
+}
 
 function routeSteps(route: RouteData): RouteStep[] {
   if (route.steps?.length) return route.steps;
@@ -102,6 +124,7 @@ export default function Home() {
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
   const [progress, setProgress] = useState<RouteProgress | null>(null);
   const [isOffRoute, setIsOffRoute] = useState(false);
+  const [reroutingStatus, setReroutingStatus] = useState<"idle" | "requesting" | "failed">("idle");
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [activeCarPosition, setActiveCarPosition] = useState<[number, number] | null>(null);
   const [carHeading, setCarHeading] = useState(0);
@@ -115,6 +138,7 @@ export default function Home() {
   const gpsRequestRef = useRef(0);
   const voiceEnabledRef = useRef(true);
   const routeRequestRef = useRef<AbortController | null>(null);
+  const rerouteRequestRef = useRef<AbortController | null>(null);
   const planningPanelRef = useRef<HTMLElement | null>(null);
   const sessionThemeRef = useRef<Theme | null>(null);
 
@@ -143,7 +167,12 @@ export default function Home() {
       window.removeEventListener("storage", syncStoredTheme);
       gpsRequestRef.current += 1;
       routeRequestRef.current?.abort();
-      if (watchIdRef.current !== null) navigator.geolocation?.clearWatch(watchIdRef.current);
+      const reroute = rerouteRequestRef.current;
+      rerouteRequestRef.current = null;
+      reroute?.abort();
+      const watchId = watchIdRef.current;
+      watchIdRef.current = null;
+      if (watchId !== null) navigator.geolocation?.clearWatch(watchId);
       window.speechSynthesis?.cancel();
     };
   }, []);
@@ -216,6 +245,9 @@ export default function Home() {
   };
 
   const stopNavigationWatch = () => {
+    const reroute = rerouteRequestRef.current;
+    rerouteRequestRef.current = null;
+    reroute?.abort();
     if (watchIdRef.current !== null) {
       navigator.geolocation?.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
@@ -236,6 +268,7 @@ export default function Home() {
     setIsMapFollowActive(true);
     setProgress(null);
     setIsOffRoute(false);
+    setReroutingStatus("idle");
     setGpsLost(false);
     setGpsAccuracy(null);
     setCurrentSpeedKmh(null);
@@ -249,8 +282,15 @@ export default function Home() {
       return;
     }
 
-    const track = createRouteTracker(geometry, steps);
+    const destination = displayedRouteData.path.at(-1) ?? displayedRouteData.destination;
+    const destinationCoord = destination && isGpsLocation(destination) ? displayedRouteData.coordinates.at(-1) : undefined;
+    const confirmation = createOffRouteConfirmation();
+    let track = createRouteTracker(geometry, steps);
+    let activeSteps = steps;
     let previous: { position: [number, number]; timestamp: number } | null = null;
+    let latestOffRouteFix: { position: Coordinate; accuracy: number; timestamp: number } | null = null;
+    let lastGpsTimestamp = -Infinity;
+    let nextRerouteAt = 0;
     let announcedStep = -1;
     let arrivalAnnounced = false;
     const pauseVoiceGuidance = () => {
@@ -258,13 +298,91 @@ export default function Home() {
       announcedStep = -1;
       window.speechSynthesis?.cancel();
     };
+
+    const clearOffRouteConfirmation = () => {
+      confirmation.reset();
+      latestOffRouteFix = null;
+      const request = rerouteRequestRef.current;
+      rerouteRequestRef.current = null;
+      request?.abort();
+      setReroutingStatus("idle");
+    };
+
+    const updateProgress = (next: RouteProgress, replacedRoute = false) => {
+      setProgress(next);
+      setCurrentStepIndex(next.stepIndex);
+
+      if (next.arrived) {
+        arrivalAnnounced = true;
+        speakInstruction("You have arrived at your destination.");
+      } else if (next.stepIndex !== announcedStep || replacedRoute) {
+        announcedStep = next.stepIndex;
+        const step = activeSteps[next.stepIndex];
+        const instruction = step.type !== "arrive" ? step.instruction : "";
+        if (replacedRoute) speakInstruction(`New route found. ${instruction}`.trim());
+        else if (instruction) speakInstruction(instruction);
+      }
+    };
+
+    const rerouteFrom = async (position: Coordinate) => {
+      if (!destination || rerouteRequestRef.current || Date.now() < nextRerouteAt) return;
+
+      const request = new AbortController();
+      rerouteRequestRef.current = request;
+      nextRerouteAt = Date.now() + REROUTE_COOLDOWN_MS;
+      setReroutingStatus("requesting");
+      const timeout = window.setTimeout(() => request.abort(), REROUTE_TIMEOUT_MS);
+
+      try {
+        const route = await requestRoute({ source: GPS_LOCATION, destination, userCoord: position, destinationCoord }, request.signal);
+        if (rerouteRequestRef.current !== request || !latestOffRouteFix) return;
+
+        const updatedDestination = route.path.at(-1);
+        const updatedCoordinate = route.coordinates.at(-1);
+        const sameDestination = destinationCoord
+          ? Boolean(updatedDestination && isGpsLocation(updatedDestination) && isCoordinate(updatedCoordinate) &&
+            distanceMeters(destinationCoord, updatedCoordinate) < 1)
+          : updatedDestination?.toLowerCase() === destination.toLowerCase();
+        if (request.signal.aborted || !canNavigateRoute(route) || !sameDestination) {
+          throw new Error("Road directions unavailable for the replacement route.");
+        }
+
+        const replacementSteps = routeSteps(route);
+        const replacementTrack = createRouteTracker(route.geometry ?? [], replacementSteps);
+        const next = replacementTrack?.(latestOffRouteFix.position, latestOffRouteFix.accuracy);
+        if (!replacementTrack || !next || Date.now() - latestOffRouteFix.timestamp > MAX_REROUTE_FIX_AGE_MS) {
+          throw new Error("The replacement route does not match the latest position.");
+        }
+
+        track = replacementTrack;
+        activeSteps = replacementSteps;
+        confirmation.reset();
+        latestOffRouteFix = null;
+        setOptimalRouteData(route);
+        setDisplayedRouteData(route);
+        setIsAlternateSelected(false);
+        setIsOffRoute(false);
+        setReroutingStatus("idle");
+        updateProgress(next, true);
+      } catch {
+        if (rerouteRequestRef.current !== request) return;
+        nextRerouteAt = Date.now() + REROUTE_RETRY_MS;
+        setReroutingStatus("failed");
+      } finally {
+        window.clearTimeout(timeout);
+        if (rerouteRequestRef.current === request) rerouteRequestRef.current = null;
+      }
+    };
+
     const watchId = navigator.geolocation.watchPosition(
       ({ coords, timestamp }) => {
-        if (watchIdRef.current !== watchId) return;
+        if (watchIdRef.current !== watchId || !Number.isFinite(timestamp) || timestamp <= lastGpsTimestamp) return;
+        lastGpsTimestamp = timestamp;
         const position: [number, number] = [coords.latitude, coords.longitude];
         setGpsAccuracy(coords.accuracy);
         setGpsLost(false);
         if (coords.accuracy > MAX_GUIDANCE_ACCURACY_METERS) {
+          clearOffRouteConfirmation();
           previous = null;
           setCurrentSpeedKmh(null);
           setSpeedStatus("unavailable");
@@ -302,24 +420,20 @@ export default function Home() {
         setIsOffRoute(!next);
         if (!next) {
           pauseVoiceGuidance();
+          if (Date.now() - timestamp <= MAX_REROUTE_FIX_AGE_MS) {
+            latestOffRouteFix = { position, accuracy: coords.accuracy, timestamp };
+            if (confirmation.observe(timestamp)) void rerouteFrom(position);
+          } else {
+            clearOffRouteConfirmation();
+          }
           return;
         }
-        setProgress(next);
-        setCurrentStepIndex(next.stepIndex);
-
-        if (next.stepIndex !== announcedStep) {
-          announcedStep = next.stepIndex;
-          if (!next.arrived && steps[next.stepIndex].type !== "arrive") {
-            speakInstruction(steps[next.stepIndex].instruction);
-          }
-        }
-        if (next.arrived) {
-          arrivalAnnounced = true;
-          speakInstruction("You have arrived at your destination.");
-        }
+        clearOffRouteConfirmation();
+        updateProgress(next);
       },
       () => {
         if (watchIdRef.current !== watchId) return;
+        clearOffRouteConfirmation();
         previous = null;
         setGpsLost(true);
         setCurrentSpeedKmh(null);
@@ -366,7 +480,7 @@ export default function Home() {
     setError(null);
 
     try {
-      const bodyPayload: { source: string; destination: string; userCoord?: [number, number] } = {
+      const bodyPayload: RouteRequest = {
         source, destination,
       };
       if (isGpsLocation(source) || isGpsLocation(destination)) {
@@ -374,21 +488,8 @@ export default function Home() {
         bodyPayload.userCoord = userLocation;
       }
 
-      const response = await fetch("/api/shortest-path", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(bodyPayload),
-        signal: controller.signal,
-      });
-
-      const data = await response.json().catch(() => null);
+      const data = await requestRoute(bodyPayload, controller.signal);
       if (controller.signal.aborted) return;
-
-      if (!response.ok || !data?.path?.length || !data?.coordinates?.length) {
-        throw new Error(data?.error || "The route service could not return a route. Try again.");
-      }
 
       setIsAlternateSelected(false);
       setOptimalRouteData(data);
@@ -606,6 +707,7 @@ export default function Home() {
             isRoutePreview={isRoutePreview}
             isManeuverPreview={!!progress && progress.stepIndex !== currentStepIndex}
             isOffRoute={isOffRoute}
+            reroutingStatus={reroutingStatus}
             arrived={progress?.arrived}
             voiceEnabled={voiceEnabled}
             currentSpeedKmh={currentSpeedKmh}

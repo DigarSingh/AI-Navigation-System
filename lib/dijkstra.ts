@@ -492,8 +492,10 @@ async function planRoute(
 
   if (requestRoadGeometry) {
     // Route from the exact GPS endpoint without a detour through its nearest city center.
-    const roadPath = route.path.length === 1 ? [...path] : [...route.path];
-    const roadCoordinates = route.path.length === 1 ? [...coordinates] : route.path.map((city) => CITY_COORDS[city]);
+    const roadPath = route.path.length === 1 ? [path[0], path[path.length - 1]] : [...route.path];
+    const roadCoordinates = route.path.length === 1
+      ? [coordinates[0], coordinates[coordinates.length - 1]]
+      : route.path.map((city) => CITY_COORDS[city]);
     if (originGps) {
       roadPath[0] = "Your Location";
       roadCoordinates[0] = originGps;
@@ -565,10 +567,11 @@ function findAlternate(route: GraphRoute): GraphRoute | null {
 export async function computeDijkstraRoute(
   sourceInput: string,
   destinationInput: string,
-  userCoord?: Coordinate
+  sourceCoord?: Coordinate,
+  destinationCoord = sourceCoord
 ): Promise<ComputedRoute> {
-  const origin = getEndpoint(sourceInput, "Source", userCoord);
-  const target = getEndpoint(destinationInput, "Destination", userCoord);
+  const origin = getEndpoint(sourceInput, "Source", sourceCoord);
+  const target = getEndpoint(destinationInput, "Destination", destinationCoord);
   if (sameCoordinate(origin.gps ?? CITY_COORDS[origin.city], target.gps ?? CITY_COORDS[target.city])) {
     throw new RouteInputError("Source and destination cannot be the same", 400);
   }

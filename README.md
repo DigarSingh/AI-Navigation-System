@@ -274,7 +274,7 @@ Copy `.env.example` to `.env.local` for Next.js overrides.
 }
 ```
 
-GPS routes use the source or destination name "Your Location" and a coordinate pair in latitude, longitude order. Send the pair as `userCoord` to Next.js or `user_coord` to Flask.
+GPS routes use the source or destination name "Your Location" and coordinate pairs in latitude, longitude order. For a single GPS endpoint, send `userCoord` to Next.js or `user_coord` to Flask. For distinct GPS endpoints, send `sourceCoord` and `destinationCoord` to Next.js or `source_coord` and `destination_coord` to Flask. Endpoint-specific values take precedence over the shared coordinate.
 
 Each route includes its own steps with maneuver locations in latitude, longitude order. When `geometry_is_approximate` is true, the polyline connects city and GPS waypoints, and the steps describe those waypoints. Live turn-by-turn navigation uses road geometry from OSRM.
 
